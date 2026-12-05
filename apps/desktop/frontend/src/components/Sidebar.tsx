@@ -8,6 +8,7 @@ import {
   Settings,
   Users,
 } from "lucide-react";
+import { Logo } from "./Logo";
 import type { NavSection } from "../types";
 
 interface SidebarProps {
@@ -56,16 +57,7 @@ export function Sidebar({
       }}
     >
       <div className="mb-6 flex items-center gap-2.5 px-2.5">
-        <div
-          className="flex h-7 w-7 items-center justify-center border text-xs font-semibold tracking-tight"
-          style={{
-            borderColor: "var(--text-primary)",
-            backgroundColor: "var(--text-primary)",
-            color: "var(--bg-main)",
-          }}
-        >
-          AM
-        </div>
+        <Logo size={28} className="shrink-0" />
         <div>
           <div className="text-sm font-semibold tracking-tight">ALLMOUNT</div>
           <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>

@@ -1,11 +1,16 @@
+import { Logo } from "../components/Logo";
+
 export function AboutPage() {
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">About ALLMOUNT</h1>
-        <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-          Open-Source Universal Virtual Drive Manager · Version 0.1.0 (Phase 1 — Windows MVP)
-        </p>
+      <div className="flex items-center gap-3.5">
+        <Logo size={44} className="shrink-0" />
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">About ALLMOUNT</h1>
+          <p className="mt-0.5 text-sm" style={{ color: "var(--text-secondary)" }}>
+            Open-Source Universal Virtual Drive Manager · Version 0.1.0 (Phase 1 — Windows MVP)
+          </p>
+        </div>
       </div>
 
       <div className="mono-card space-y-3 rounded-lg p-5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
