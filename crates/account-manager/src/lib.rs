@@ -63,7 +63,7 @@ impl AccountManager {
         Ok(())
     }
 
-    /// Lists all persisted accounts, enriched with live in-memory auth/connection status.
+    /// Lists all persisted accounts plus active in-memory login attempts, enriched with live status.
     pub async fn list_accounts(&self) -> Result<Vec<AccountRecord>> {
         let mut records = self.db.list_accounts()?;
         for rec in &mut records {
@@ -73,7 +73,16 @@ impl AccountManager {
                 rec.status = AccountStatus::Disconnected;
             }
         }
+        for live in self.telegram.list_snapshots().await {
+            if !records.iter().any(|r| r.id == live.id) {
+                records.push(live);
+            }
+        }
         Ok(records)
+    }
+
+    pub fn cleanup_unauthenticated_accounts(&self) -> Result<usize> {
+        self.db.delete_unauthenticated_accounts()
     }
 
     /// Starts adding and authenticating a new Telegram account using QR or phone number.
@@ -105,12 +114,19 @@ impl AccountManager {
             last_connected_at: None,
         };
 
-        self.db.upsert_account(&record)?;
-        let started = self
+        // Keep pending authentication in memory until AuthorizationState::Ready succeeds
+        // so cancelled or incomplete attempts never leave phantom accounts in SQLite.
+        let started = match self
             .telegram
             .start_account_session(record, method, phone_number, false)
-            .await?;
-        self.db.upsert_account(&started)?;
+            .await
+        {
+            Ok(acc) => acc,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&self.paths.account_session_dir(id));
+                return Err(err);
+            }
+        };
         self.log_activity(
             Some(id),
             "account",
@@ -126,9 +142,10 @@ impl AccountManager {
             .db
             .get_account(account_id)?
             .ok_or_else(|| AllmountError::NotFound(format!("account {account_id}")))?;
+        let has_completed_login = record.telegram_user_id.is_some();
         let started = self
             .telegram
-            .start_account_session(record, AccountAuthMethod::QrCode, None, true)
+            .start_account_session(record, AccountAuthMethod::QrCode, None, has_completed_login)
             .await?;
         self.db.upsert_account(&started)?;
         self.log_activity(
@@ -141,7 +158,15 @@ impl AccountManager {
     }
 
     pub async fn sync_account_snapshot(&self, snapshot: &AccountRecord) -> Result<()> {
-        self.db.upsert_account(snapshot)
+        // Persist once authenticated (or if already persisted in SQLite).
+        let already_saved = self.db.get_account(snapshot.id)?.is_some();
+        if already_saved
+            || snapshot.telegram_user_id.is_some()
+            || matches!(snapshot.status, AccountStatus::Connected)
+        {
+            self.db.upsert_account(snapshot)?;
+        }
+        Ok(())
     }
 
     pub async fn submit_phone_number(&self, account_id: AccountId, phone: String) -> Result<()> {
@@ -181,17 +206,26 @@ impl AccountManager {
 
     /// Removes an account from ALLMOUNT without deleting remote Telegram channels or their contents.
     pub async fn remove_account(&self, account_id: AccountId, delete_local_session: bool) -> Result<()> {
-        let record = self
-            .db
-            .get_account(account_id)?
+        let db_record = self.db.get_account(account_id)?;
+        let mem_record = self.telegram.get_account_snapshot(account_id).await;
+        let record = db_record
+            .as_ref()
+            .or(mem_record.as_ref())
+            .cloned()
             .ok_or_else(|| AllmountError::NotFound(format!("account {account_id}")))?;
 
-        // Refuse removal if drives still reference this account.
-        self.db.delete_account(account_id)?;
-        let _ = self.telegram.disconnect_account(account_id).await;
+        self.telegram.purge_account_runtime(account_id).await;
+        if db_record.is_some() {
+            self.db.delete_account(account_id)?;
+        }
 
         if delete_local_session && record.session_dir.exists() {
-            let _ = std::fs::remove_dir_all(&record.session_dir);
+            for _ in 0..5 {
+                if std::fs::remove_dir_all(&record.session_dir).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
         }
 
         let _ = self

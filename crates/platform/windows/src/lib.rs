@@ -2,9 +2,13 @@
 
 #[cfg(windows)]
 mod winfsp_fs {
-    use allmount_core::{AllmountError, DriveId, NodeKind, Result, VfsNode};
+    use allmount_core::{
+        is_internal_metadata_name, is_transient_temp_name, ActivityLevel, AllmountError, DriveId,
+        NodeKind, Result, VfsNode,
+    };
     use allmount_virtual_filesystem::VirtualFileSystem;
     use chrono::{DateTime, Utc};
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
@@ -15,15 +19,26 @@ mod winfsp_fs {
     use uuid::Uuid;
     use windows::core::{w, HSTRING};
     use windows::Win32::Foundation::{
-        STATUS_DIRECTORY_NOT_EMPTY, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
-        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
+        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL,
+        STATUS_BUFFER_OVERFLOW, STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_IS_A_DIRECTORY,
+        STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{GetSecurityDescriptorLength, PSECURITY_DESCRIPTOR};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
     use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     };
 
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::System::Registry::{
         RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
@@ -97,14 +112,59 @@ mod winfsp_fs {
         }
     }
 
+    static DEFAULT_SD: OnceLock<Vec<u8>> = OnceLock::new();
+
+    /// Returns a cached self-relative Windows security descriptor granting Full Control to Everyone,
+    /// so Windows Explorer Cut/Copy/Paste security queries always succeed cleanly.
+    fn default_security_descriptor() -> &'static [u8] {
+        DEFAULT_SD
+            .get_or_init(|| unsafe {
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                let mut sd_len = 0u32;
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    w!("O:BAG:BAD:(A;;FA;;;WD)"),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    Some(&mut sd_len),
+                )
+                .is_ok()
+                    && !sd.0.is_null()
+                {
+                    let len = (GetSecurityDescriptorLength(sd) as usize).max(sd_len as usize);
+                    let bytes = std::slice::from_raw_parts(sd.0.cast::<u8>(), len).to_vec();
+                    let _ = LocalFree(Some(HLOCAL(sd.0)));
+                    return bytes;
+                }
+                Vec::new()
+            })
+            .as_slice()
+    }
+
     pub struct AllmountFileContext {
-        vfs_path: String,
+        vfs_path: Mutex<String>,
         is_dir: bool,
         dir_buffer: DirBuffer,
         staged_write_path: Option<PathBuf>,
         staged_file: Mutex<Option<std::fs::File>>,
+        cached_read_file: Mutex<Option<std::fs::File>>,
+        pending_read_path: Option<PathBuf>,
         dirty: AtomicBool,
         delete_on_cleanup: AtomicBool,
+    }
+
+    impl AllmountFileContext {
+        fn vfs_path(&self) -> String {
+            self.vfs_path
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        }
+
+        fn set_vfs_path(&self, next: String) {
+            if let Ok(mut g) = self.vfs_path.lock() {
+                *g = next;
+            }
+        }
     }
 
     pub struct AllmountWinFspContext {
@@ -113,12 +173,55 @@ mod winfsp_fs {
         vfs: Arc<VirtualFileSystem>,
         rt: Handle,
         created_at: DateTime<Utc>,
+        pending_creates: Mutex<HashMap<String, (String, PathBuf)>>,
     }
 
     impl AllmountWinFspContext {
         fn normalize_win_path(raw: &U16CStr) -> String {
             let s = raw.to_string_lossy();
             s.replace('\\', "/")
+        }
+
+        fn path_key(vfs_path: &str) -> String {
+            let trimmed = vfs_path.trim_matches('/');
+            if trimmed.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", trimmed.to_ascii_lowercase())
+            }
+        }
+
+        fn get_pending_path(&self, vfs_path: &str) -> Option<PathBuf> {
+            let key = Self::path_key(vfs_path);
+            self.pending_creates
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&key).map(|(_, p)| p.clone()))
+        }
+
+        fn list_pending_children(&self, dir_vfs_path: &str) -> Vec<(String, PathBuf)> {
+            let dir_key = Self::path_key(dir_vfs_path);
+            let Ok(map) = self.pending_creates.lock() else {
+                return Vec::new();
+            };
+            map.iter()
+                .filter_map(|(k, (display_name, path))| {
+                    let trimmed = k.trim_start_matches('/');
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let p_key = if let Some((p, _)) = trimmed.rsplit_once('/') {
+                        format!("/{p}")
+                    } else {
+                        "/".to_string()
+                    };
+                    if p_key == dir_key {
+                        Some((display_name.clone(), path.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         }
 
         fn to_filetime(dt: DateTime<Utc>) -> u64 {
@@ -130,11 +233,15 @@ mod winfsp_fs {
         }
 
         fn fill_file_info_from_node(node: &VfsNode, out: &mut FileInfo) {
-            out.file_attributes = if node.kind == NodeKind::Folder {
+            let mut attrs = if node.kind == NodeKind::Folder {
                 FILE_ATTRIBUTE_DIRECTORY.0
             } else {
-                FILE_ATTRIBUTE_NORMAL.0
+                FILE_ATTRIBUTE_ARCHIVE.0
             };
+            if node.name.starts_with('.') || is_transient_temp_name(&node.name) {
+                attrs |= FILE_ATTRIBUTE_HIDDEN.0;
+            }
+            out.file_attributes = attrs;
             out.file_size = node.size_bytes;
             out.allocation_size = node.size_bytes.div_ceil(4096).saturating_mul(4096);
             out.creation_time = Self::to_filetime(node.created_at);
@@ -189,7 +296,8 @@ mod winfsp_fs {
             }
             if !staged_path.exists() {
                 // If an existing file is being modified in place, hydrate staging from cache/remote first.
-                if let Ok(Some(node)) = self.vfs.resolve_path(self.drive_id, &context.vfs_path) {
+                let vfs_path = context.vfs_path();
+                if let Ok(Some(node)) = self.vfs.resolve_path(self.drive_id, &vfs_path) {
                     if let Ok(cached) = self
                         .rt
                         .block_on(self.vfs.open_file_cached(self.drive_id, node.id))
@@ -214,24 +322,84 @@ mod winfsp_fs {
         fn get_security_by_name(
             &self,
             file_name: &U16CStr,
-            _security_descriptor: Option<&mut [c_void]>,
+            security_descriptor: Option<&mut [c_void]>,
             _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
         ) -> winfsp::Result<FileSecurity> {
             let vfs_path = Self::normalize_win_path(file_name);
-            let node = self
-                .vfs
-                .resolve_path(self.drive_id, &vfs_path)
-                .map_err(Self::map_err)?;
-            let attributes = match node {
-                None => FILE_ATTRIBUTE_DIRECTORY.0,
-                Some(n) if n.kind == NodeKind::Folder => FILE_ATTRIBUTE_DIRECTORY.0,
-                Some(_) => FILE_ATTRIBUTE_NORMAL.0,
+            if vfs_path.contains(':') {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+            }
+            let attributes = match self.vfs.resolve_path(self.drive_id, &vfs_path) {
+                Ok(None) => FILE_ATTRIBUTE_DIRECTORY.0,
+                Ok(Some(n)) => {
+                    let mut attrs = if n.kind == NodeKind::Folder {
+                        FILE_ATTRIBUTE_DIRECTORY.0
+                    } else {
+                        FILE_ATTRIBUTE_ARCHIVE.0
+                    };
+                    if n.name.starts_with('.') || is_transient_temp_name(&n.name) {
+                        attrs |= FILE_ATTRIBUTE_HIDDEN.0;
+                    }
+                    attrs
+                }
+                Err(AllmountError::NotFound(_)) => {
+                    if self.get_pending_path(&vfs_path).is_some() {
+                        FILE_ATTRIBUTE_ARCHIVE.0
+                    } else {
+                        return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+                    }
+                }
+                Err(e) => return Err(Self::map_err(e)),
             };
+            let sd = default_security_descriptor();
+            if let Some(buf) = security_descriptor {
+                if buf.len() >= sd.len() && !sd.is_empty() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            sd.as_ptr(),
+                            buf.as_mut_ptr().cast::<u8>(),
+                            sd.len(),
+                        );
+                    }
+                }
+            }
             Ok(FileSecurity {
                 reparse: false,
-                sz_security_descriptor: 0,
+                sz_security_descriptor: sd.len() as u64,
                 attributes,
             })
+        }
+
+        fn get_security(
+            &self,
+            _context: &Self::FileContext,
+            security_descriptor: Option<&mut [c_void]>,
+        ) -> winfsp::Result<u64> {
+            let sd = default_security_descriptor();
+            if let Some(buf) = security_descriptor {
+                if buf.len() < sd.len() {
+                    return Err(STATUS_BUFFER_OVERFLOW.into());
+                }
+                if !sd.is_empty() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            sd.as_ptr(),
+                            buf.as_mut_ptr().cast::<u8>(),
+                            sd.len(),
+                        );
+                    }
+                }
+            }
+            Ok(sd.len() as u64)
+        }
+
+        fn set_security(
+            &self,
+            _context: &Self::FileContext,
+            _security_information: u32,
+            _modification_descriptor: winfsp::filesystem::ModificationDescriptor,
+        ) -> winfsp::Result<()> {
+            Ok(())
         }
 
         fn open(
@@ -242,23 +410,59 @@ mod winfsp_fs {
             file_info: &mut OpenFileInfo,
         ) -> winfsp::Result<Self::FileContext> {
             let vfs_path = Self::normalize_win_path(file_name);
-            let node_opt = self
-                .vfs
-                .resolve_path(self.drive_id, &vfs_path)
-                .map_err(Self::map_err)?;
+            if vfs_path.contains(':') {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+            }
+            let delete_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0;
+            let node_opt = match self.vfs.resolve_path(self.drive_id, &vfs_path) {
+                Ok(opt) => opt,
+                Err(AllmountError::NotFound(_)) => {
+                    if let Some(pending_path) = self.get_pending_path(&vfs_path) {
+                        if (create_options & FILE_DIRECTORY_FILE) != 0 {
+                            return Err(STATUS_NOT_A_DIRECTORY.into());
+                        }
+                        let meta = std::fs::metadata(&pending_path).ok();
+                        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let ft = Self::to_filetime(Utc::now());
+                        let info = file_info.as_mut();
+                        info.file_attributes = FILE_ATTRIBUTE_ARCHIVE.0;
+                        info.file_size = len;
+                        info.allocation_size = len.div_ceil(4096).saturating_mul(4096);
+                        info.creation_time = ft;
+                        info.last_access_time = ft;
+                        info.last_write_time = ft;
+                        info.change_time = ft;
+                        return Ok(AllmountFileContext {
+                            vfs_path: Mutex::new(vfs_path),
+                            is_dir: false,
+                            dir_buffer: DirBuffer::new(),
+                            staged_write_path: None,
+                            staged_file: Mutex::new(None),
+                            cached_read_file: Mutex::new(None),
+                            pending_read_path: Some(pending_path),
+                            dirty: AtomicBool::new(false),
+                            delete_on_cleanup: AtomicBool::new(delete_on_close),
+                        });
+                    }
+                    return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+                }
+                Err(err) => return Err(Self::map_err(err)),
+            };
 
             match node_opt {
                 None => {
                     if (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
-                        return Err(winfsp::FspError::from(STATUS_UNEXPECTED_IO_ERROR));
+                        return Err(winfsp::FspError::from(STATUS_FILE_IS_A_DIRECTORY));
                     }
                     self.fill_root_info(file_info.as_mut());
                     Ok(AllmountFileContext {
-                        vfs_path,
+                        vfs_path: Mutex::new(vfs_path),
                         is_dir: true,
                         dir_buffer: DirBuffer::new(),
                         staged_write_path: None,
                         staged_file: Mutex::new(None),
+                        cached_read_file: Mutex::new(None),
+                        pending_read_path: None,
                         dirty: AtomicBool::new(false),
                         delete_on_cleanup: AtomicBool::new(false),
                     })
@@ -266,7 +470,7 @@ mod winfsp_fs {
                 Some(node) => {
                     let is_dir = node.kind == NodeKind::Folder;
                     if is_dir && (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
-                        return Err(STATUS_UNEXPECTED_IO_ERROR.into());
+                        return Err(STATUS_FILE_IS_A_DIRECTORY.into());
                     }
                     if !is_dir && (create_options & FILE_DIRECTORY_FILE) != 0 {
                         return Err(STATUS_NOT_A_DIRECTORY.into());
@@ -282,19 +486,22 @@ mod winfsp_fs {
                         )
                     };
                     Ok(AllmountFileContext {
-                        vfs_path,
+                        vfs_path: Mutex::new(vfs_path),
                         is_dir,
                         dir_buffer: DirBuffer::new(),
                         staged_write_path,
                         staged_file: Mutex::new(None),
+                        cached_read_file: Mutex::new(None),
+                        pending_read_path: None,
                         dirty: AtomicBool::new(false),
-                        delete_on_cleanup: AtomicBool::new(false),
+                        delete_on_cleanup: AtomicBool::new(delete_on_close),
                     })
                 }
             }
         }
 
         fn close(&self, context: Self::FileContext) {
+            drop(context.cached_read_file);
             drop(context.staged_file);
             if let Some(staged) = context.staged_write_path {
                 if staged.exists() {
@@ -316,30 +523,46 @@ mod winfsp_fs {
             file_info: &mut OpenFileInfo,
         ) -> winfsp::Result<Self::FileContext> {
             let vfs_path = Self::normalize_win_path(file_name);
+            if vfs_path.contains(':') {
+                return Err(STATUS_INVALID_PARAMETER.into());
+            }
             let is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
+            let delete_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0;
 
             if is_dir {
                 let node = self
                     .rt
-                    .block_on(self.vfs.create_folder_by_path(self.drive_id, &vfs_path))
+                    .block_on(self.vfs.create_folder_fast(self.drive_id, &vfs_path))
                     .map_err(Self::map_err)?;
                 Self::fill_file_info_from_node(&node, file_info.as_mut());
                 return Ok(AllmountFileContext {
-                    vfs_path,
+                    vfs_path: Mutex::new(vfs_path),
                     is_dir: true,
                     dir_buffer: DirBuffer::new(),
                     staged_write_path: None,
                     staged_file: Mutex::new(None),
+                    cached_read_file: Mutex::new(None),
+                    pending_read_path: None,
                     dirty: AtomicBool::new(false),
-                    delete_on_cleanup: AtomicBool::new(false),
+                    delete_on_cleanup: AtomicBool::new(delete_on_close),
                 });
             }
 
             // Validate path & parent existence before creating a staged file.
-            let _ = self
+            let (_parent_id, leaf_name) = self
                 .vfs
                 .resolve_parent_and_name(self.drive_id, &vfs_path)
                 .map_err(Self::map_err)?;
+            if let Ok(Some(ex)) = self.vfs.resolve_path(self.drive_id, &vfs_path) {
+                return Err(if ex.kind == NodeKind::Folder {
+                    STATUS_FILE_IS_A_DIRECTORY.into()
+                } else {
+                    STATUS_OBJECT_NAME_COLLISION.into()
+                });
+            }
+            if self.get_pending_path(&vfs_path).is_some() {
+                return Err(STATUS_OBJECT_NAME_COLLISION.into());
+            }
 
             let staged_path = self
                 .vfs
@@ -355,9 +578,13 @@ mod winfsp_fs {
                 .write(true)
                 .open(&staged_path)?;
 
+            if let Ok(mut pending) = self.pending_creates.lock() {
+                pending.insert(Self::path_key(&vfs_path), (leaf_name, staged_path.clone()));
+            }
+
             let ft = Self::to_filetime(Utc::now());
             let info = file_info.as_mut();
-            info.file_attributes = FILE_ATTRIBUTE_NORMAL.0;
+            info.file_attributes = FILE_ATTRIBUTE_ARCHIVE.0;
             info.file_size = 0;
             info.allocation_size = 0;
             info.creation_time = ft;
@@ -366,13 +593,15 @@ mod winfsp_fs {
             info.change_time = ft;
 
             Ok(AllmountFileContext {
-                vfs_path,
+                vfs_path: Mutex::new(vfs_path),
                 is_dir: false,
                 dir_buffer: DirBuffer::new(),
                 staged_write_path: Some(staged_path),
                 staged_file: Mutex::new(Some(file)),
+                cached_read_file: Mutex::new(None),
+                pending_read_path: None,
                 dirty: AtomicBool::new(true),
-                delete_on_cleanup: AtomicBool::new(false),
+                delete_on_cleanup: AtomicBool::new(delete_on_close),
             })
         }
 
@@ -384,17 +613,27 @@ mod winfsp_fs {
                 }
                 *guard = None;
             }
+            if let Ok(mut rg) = context.cached_read_file.lock() {
+                *rg = None;
+            }
+            let vfs_path = context.vfs_path();
+            let path_key = Self::path_key(&vfs_path);
 
             if should_delete {
+                if context.staged_write_path.is_some() {
+                    if let Ok(mut pending) = self.pending_creates.lock() {
+                        pending.remove(&path_key);
+                    }
+                }
                 if let Some(ref staged) = context.staged_write_path {
                     let _ = std::fs::remove_file(staged);
                 }
-                if let Ok(Some(node)) = self.vfs.resolve_path(self.drive_id, &context.vfs_path) {
+                if let Ok(Some(node)) = self.vfs.resolve_path(self.drive_id, &vfs_path) {
                     if let Err(err) =
                         self.rt
                             .block_on(self.vfs.delete_node(self.drive_id, node.id, true))
                     {
-                        warn!(drive_id = %self.drive_id, path = %context.vfs_path, %err, "WinFsp cleanup delete failed");
+                        warn!(drive_id = %self.drive_id, path = %vfs_path, %err, "WinFsp cleanup delete failed");
                     }
                 }
                 return;
@@ -403,16 +642,27 @@ mod winfsp_fs {
             if !context.is_dir && context.dirty.swap(false, Ordering::SeqCst) {
                 if let Some(ref staged_path) = context.staged_write_path {
                     if staged_path.exists() {
-                        debug!(drive_id = %self.drive_id, path = %context.vfs_path, "Committing staged WinFsp write to VFS/Telegram");
-                        if let Err(err) = self.rt.block_on(self.vfs.commit_staged_file(
+                        debug!(drive_id = %self.drive_id, path = %vfs_path, "Staging WinFsp write for background Telegram upload");
+                        if let Err(err) = self.rt.block_on(self.vfs.stage_and_enqueue_upload(
                             self.drive_id,
-                            &context.vfs_path,
+                            &vfs_path,
                             staged_path,
                         )) {
-                            warn!(drive_id = %self.drive_id, path = %context.vfs_path, %err, "Failed to commit staged file");
+                            warn!(drive_id = %self.drive_id, path = %vfs_path, %err, "Failed to commit staged file");
+                            self.vfs.log_activity(
+                                self.drive_id,
+                                "filesystem",
+                                &format!("Failed to queue upload for '{vfs_path}': {err}"),
+                                ActivityLevel::Error,
+                            );
                         }
-                        let _ = std::fs::remove_file(staged_path);
+                        if staged_path.exists() {
+                            let _ = std::fs::remove_file(staged_path);
+                        }
                     }
+                }
+                if let Ok(mut pending) = self.pending_creates.lock() {
+                    pending.remove(&path_key);
                 }
             }
         }
@@ -442,7 +692,7 @@ mod winfsp_fs {
                 if let Some(ref staged) = context.staged_write_path {
                     if let Ok(meta) = std::fs::metadata(staged) {
                         let ft = Self::to_filetime(Utc::now());
-                        file_info.file_attributes = FILE_ATTRIBUTE_NORMAL.0;
+                        file_info.file_attributes = FILE_ATTRIBUTE_ARCHIVE.0;
                         file_info.file_size = meta.len();
                         file_info.allocation_size = meta.len().div_ceil(4096).saturating_mul(4096);
                         file_info.creation_time = ft;
@@ -453,10 +703,31 @@ mod winfsp_fs {
                     }
                 }
             }
-            let node_opt = self
-                .vfs
-                .resolve_path(self.drive_id, &context.vfs_path)
-                .map_err(Self::map_err)?;
+            let vfs_path = context.vfs_path();
+            let node_opt = match self.vfs.resolve_path(self.drive_id, &vfs_path) {
+                Ok(opt) => opt,
+                Err(AllmountError::NotFound(_)) => {
+                    if let Some(pending) = self
+                        .get_pending_path(&vfs_path)
+                        .or_else(|| context.pending_read_path.clone())
+                    {
+                        if let Ok(meta) = std::fs::metadata(pending) {
+                            let ft = Self::to_filetime(Utc::now());
+                            file_info.file_attributes = FILE_ATTRIBUTE_ARCHIVE.0;
+                            file_info.file_size = meta.len();
+                            file_info.allocation_size =
+                                meta.len().div_ceil(4096).saturating_mul(4096);
+                            file_info.creation_time = ft;
+                            file_info.last_access_time = ft;
+                            file_info.last_write_time = ft;
+                            file_info.change_time = ft;
+                            return Ok(());
+                        }
+                    }
+                    return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+                }
+                Err(e) => return Err(Self::map_err(e)),
+            };
             match node_opt {
                 None => self.fill_root_info(file_info),
                 Some(node) => Self::fill_file_info_from_node(&node, file_info),
@@ -496,9 +767,10 @@ mod winfsp_fs {
             }
             if marker.is_none() {
                 let lock = context.dir_buffer.acquire(true, None)?;
+                let vfs_path = context.vfs_path();
                 let folder_node = self
                     .vfs
-                    .resolve_path(self.drive_id, &context.vfs_path)
+                    .resolve_path(self.drive_id, &vfs_path)
                     .map_err(Self::map_err)?;
                 let folder_id = folder_node.as_ref().map(|n| n.id);
                 let children = self
@@ -519,10 +791,38 @@ mod winfsp_fs {
                 self.fill_root_info(dotdot.file_info_mut());
                 lock.write(&mut dotdot)?;
 
-                for child in children {
+                for child in &children {
+                    if is_internal_metadata_name(&child.name) {
+                        continue;
+                    }
                     let mut entry = DirInfo::<255>::new();
                     if entry.set_name(&child.name).is_ok() {
-                        Self::fill_file_info_from_node(&child, entry.file_info_mut());
+                        Self::fill_file_info_from_node(child, entry.file_info_mut());
+                        if lock.write(&mut entry).is_err() {
+                            break;
+                        }
+                    }
+                }
+                for (pending_name, pending_path) in self.list_pending_children(&vfs_path) {
+                    if is_internal_metadata_name(&pending_name)
+                        || children
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&pending_name))
+                    {
+                        continue;
+                    }
+                    let len = std::fs::metadata(&pending_path).map(|m| m.len()).unwrap_or(0);
+                    let ft = Self::to_filetime(Utc::now());
+                    let mut entry = DirInfo::<255>::new();
+                    if entry.set_name(&pending_name).is_ok() {
+                        let fi = entry.file_info_mut();
+                        fi.file_attributes = FILE_ATTRIBUTE_ARCHIVE.0;
+                        fi.file_size = len;
+                        fi.allocation_size = len.div_ceil(4096).saturating_mul(4096);
+                        fi.creation_time = ft;
+                        fi.last_access_time = ft;
+                        fi.last_write_time = ft;
+                        fi.change_time = ft;
                         if lock.write(&mut entry).is_err() {
                             break;
                         }
@@ -534,21 +834,51 @@ mod winfsp_fs {
 
         fn rename(
             &self,
-            _context: &Self::FileContext,
+            context: &Self::FileContext,
             file_name: &U16CStr,
             new_file_name: &U16CStr,
             replace_if_exists: bool,
         ) -> winfsp::Result<()> {
             let old_path = Self::normalize_win_path(file_name);
             let new_path = Self::normalize_win_path(new_file_name);
-            self.rt
-                .block_on(self.vfs.move_or_rename_by_path(
+
+            // Handle open-handle renames on newly created/dirty files (e.g., foo.tmp -> foo.txt before cleanup).
+            if context.dirty.load(Ordering::SeqCst)
+                && self
+                    .vfs
+                    .resolve_path(self.drive_id, &old_path)
+                    .ok()
+                    .flatten()
+                    .is_none()
+            {
+                let (_parent_id, new_leaf) = self
+                    .vfs
+                    .resolve_parent_and_name(self.drive_id, &new_path)
+                    .map_err(Self::map_err)?;
+                if let Ok(mut pending) = self.pending_creates.lock() {
+                    if let Some((_, staged)) = pending.remove(&Self::path_key(&old_path)) {
+                        pending.insert(Self::path_key(&new_path), (new_leaf, staged));
+                    }
+                }
+                context.set_vfs_path(new_path);
+                return Ok(());
+            }
+
+            if let Err(err) = self.rt.block_on(self.vfs.move_or_rename_by_path_fast(
+                self.drive_id,
+                &old_path,
+                &new_path,
+                replace_if_exists,
+            )) {
+                self.vfs.log_activity(
                     self.drive_id,
-                    &old_path,
-                    &new_path,
-                    replace_if_exists,
-                ))
-                .map_err(Self::map_err)?;
+                    "filesystem",
+                    &format!("Rename '{old_path}' -> '{new_path}' failed: {err}"),
+                    ActivityLevel::Error,
+                );
+                return Err(Self::map_err(err));
+            }
+            context.set_vfs_path(new_path);
             Ok(())
         }
 
@@ -572,7 +902,8 @@ mod winfsp_fs {
             delete_file: bool,
         ) -> winfsp::Result<()> {
             if delete_file && context.is_dir {
-                if let Ok(Some(node)) = self.vfs.resolve_path(self.drive_id, &context.vfs_path) {
+                let vfs_path = context.vfs_path();
+                if let Ok(Some(node)) = self.vfs.resolve_path(self.drive_id, &vfs_path) {
                     let non_empty = self
                         .vfs
                         .has_children(self.drive_id, node.id)
@@ -626,20 +957,40 @@ mod winfsp_fs {
                 }
             }
 
-            let node = self
-                .vfs
-                .resolve_path(self.drive_id, &context.vfs_path)
-                .map_err(Self::map_err)?
-                .ok_or_else(|| winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND))?;
-            let cached_path = self
-                .rt
-                .block_on(self.vfs.open_file_cached(self.drive_id, node.id))
-                .map_err(Self::map_err)?;
-
-            let mut file = std::fs::File::open(cached_path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            let n = file.read(buffer)?;
-            Ok(n as u32)
+            {
+                let mut r_guard = context
+                    .cached_read_file
+                    .lock()
+                    .map_err(|_| winfsp::FspError::from(STATUS_UNEXPECTED_IO_ERROR))?;
+                if r_guard.is_none() {
+                    let vfs_path = context.vfs_path();
+                    match self.vfs.resolve_path(self.drive_id, &vfs_path) {
+                        Ok(Some(node)) => {
+                            let cached_path = self
+                                .rt
+                                .block_on(self.vfs.open_file_cached(self.drive_id, node.id))
+                                .map_err(Self::map_err)?;
+                            *r_guard = Some(std::fs::File::open(cached_path)?);
+                        }
+                        _ => {
+                            if let Some(pending) = self
+                                .get_pending_path(&vfs_path)
+                                .or_else(|| context.pending_read_path.clone())
+                            {
+                                *r_guard = Some(std::fs::File::open(pending)?);
+                            } else {
+                                return Err(winfsp::FspError::from(STATUS_OBJECT_NAME_NOT_FOUND));
+                            }
+                        }
+                    }
+                }
+                if let Some(ref mut file) = *r_guard {
+                    file.seek(SeekFrom::Start(offset))?;
+                    let n = file.read(buffer)?;
+                    return Ok(n as u32);
+                }
+            }
+            Err(STATUS_UNEXPECTED_IO_ERROR.into())
         }
 
         fn write(
@@ -688,9 +1039,11 @@ mod winfsp_fs {
         }
 
         fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> winfsp::Result<()> {
-            // Expose a clean virtual quota indicator and preserve the user-configured drive name.
-            out_volume_info.total_size = 1024 * 1024 * 1024 * 1024;
-            out_volume_info.free_size = 512 * 1024 * 1024 * 1024;
+            // Expose a 1 PB virtual quota for Telegram storage and preserve the drive label.
+            const ONE_PETABYTE_BYTES: u64 = 1024 * 1024 * 1024 * 1024 * 1024;
+            let used_bytes = self.vfs.drive_used_bytes(self.drive_id);
+            out_volume_info.total_size = ONE_PETABYTE_BYTES;
+            out_volume_info.free_size = ONE_PETABYTE_BYTES.saturating_sub(used_bytes);
             out_volume_info.set_volume_label(&self.drive_name);
             Ok(())
         }
@@ -725,11 +1078,14 @@ mod winfsp_fs {
                 .max_component_length(255)
                 .volume_creation_time(AllmountWinFspContext::to_filetime(Utc::now()))
                 .volume_serial_number((drive_id.0.as_u128() & 0xFFFF_FFFF) as u32)
+                .irp_timeout(300_000)
+                .file_info_timeout(0)
                 .case_sensitive_search(false)
                 .case_preserved_names(true)
                 .unicode_on_disk(true)
                 .persistent_acls(false)
-                .post_cleanup_when_modified_only(true)
+                .post_cleanup_when_modified_only(false)
+                .flush_and_purge_on_cleanup(true)
                 .filesystem_name("ALLMOUNT");
 
             let ctx = AllmountWinFspContext {
@@ -738,6 +1094,7 @@ mod winfsp_fs {
                 vfs,
                 rt,
                 created_at: Utc::now(),
+                pending_creates: Mutex::new(HashMap::new()),
             };
 
             let mut host: FileSystemHost<AllmountWinFspContext> =
@@ -772,10 +1129,51 @@ mod winfsp_fs {
             info!(drive_letter = %self.drive_letter, "Unmounted Windows drive");
         }
     }
+
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    /// Acquires a per-user Windows named mutex. If another ALLMOUNT instance is already running
+    /// (including hidden in the system tray), restores/focuses its window and returns `None`.
+    pub fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
+        unsafe {
+            let handle = match CreateMutexW(None, false, w!("Local\\ALLMOUNT_Desktop_SingleInstance"))
+            {
+                Ok(h) => h,
+                Err(_) => return Some(SingleInstanceGuard { handle: HANDLE::default() }),
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                if let Ok(hwnd) = FindWindowW(None, w!("ALLMOUNT")) {
+                    if !hwnd.0.is_null() {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                return None;
+            }
+            Some(SingleInstanceGuard { handle })
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use winfsp_fs::{ensure_winfsp_initialized, MountedWindowsDrive};
+pub use winfsp_fs::{
+    acquire_single_instance_or_focus, ensure_winfsp_initialized, MountedWindowsDrive,
+    SingleInstanceGuard,
+};
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -948,8 +1346,10 @@ mod tests {
         .expect("WinFsp mount must succeed");
 
         let drive_root = format!("{letter}:\\");
+        let new_folder_path = format!("{drive_root}New folder");
         let dir_path = format!("{drive_root}Projects");
-        std::fs::create_dir(&dir_path).expect("create dir on WinFsp drive");
+        std::fs::create_dir(&new_folder_path).expect("create placeholder dir on WinFsp drive");
+        std::fs::rename(&new_folder_path, &dir_path).expect("rename New folder to Projects");
         let file_path = format!("{dir_path}\\note.txt");
         std::fs::write(&file_path, b"Hello Windows Explorer via WinFsp!").expect("write file");
         let read_back = std::fs::read_to_string(&file_path).expect("read file back");
@@ -957,6 +1357,26 @@ mod tests {
 
         let renamed_path = format!("{dir_path}\\renamed.txt");
         std::fs::rename(&file_path, &renamed_path).expect("rename file");
+
+        // Test Cut/Move across folders AND Copy (exact same file in Root and in Folder).
+        let root_copy = format!("{drive_root}renamed.txt");
+        std::fs::copy(&renamed_path, &root_copy).expect("copy file from subfolder to root");
+        assert_eq!(
+            std::fs::read_to_string(&root_copy).expect("read root copy"),
+            "Hello Windows Explorer via WinFsp!"
+        );
+        let root_dup = format!("{drive_root}dup.txt");
+        std::fs::copy(&root_copy, &root_dup).expect("copy file within root");
+        let folder_moved = format!("{dir_path}\\dup.txt");
+        std::fs::rename(&root_dup, &folder_moved).expect("cut/move file from root into folder");
+        assert!(!Path::new(&root_dup).exists());
+        assert_eq!(
+            std::fs::read_to_string(&folder_moved).expect("read moved file in folder"),
+            "Hello Windows Explorer via WinFsp!"
+        );
+        std::fs::remove_file(&root_copy).expect("delete root copy");
+        std::fs::remove_file(&folder_moved).expect("delete moved file");
+
         let entries: Vec<_> = std::fs::read_dir(&dir_path)
             .expect("read_dir")
             .filter_map(|e| e.ok())

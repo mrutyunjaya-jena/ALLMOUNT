@@ -1,8 +1,9 @@
 use crate::credentials::load_telegram_api_credentials;
 use crate::dispatcher::TdlibDispatcher;
 use allmount_core::{
-    AccountAuthMethod, AccountId, AccountRecord, AccountStatus, AllmountError, AllmountEvent,
-    AppPaths, ProviderKind, RemoteEntry, RemoteFileRef, Result, StorageProvider, TransferProgress,
+    is_internal_metadata_name, AccountAuthMethod, AccountId, AccountRecord, AccountStatus,
+    AllmountError, AllmountEvent, AppPaths, DiscoveredContainer, DiscoveredFolder, ProviderKind,
+    RemoteEntry, RemoteFileRef, Result, StorageProvider, TransferProgress,
 };
 use allmount_security::SecretString;
 use async_trait::async_trait;
@@ -13,15 +14,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tdlib_rs::enums::{
-    AuthenticationCodeType, AuthorizationState, Chat, ChatType, File as TdFileEnum, InputFile,
-    InputMessageContent, Message as TdMessageEnum, MessageContent, Messages, Update,
-    User as TdUserEnum,
+    AuthenticationCodeType, AuthorizationState, Chat, ChatList, ChatType, Chats,
+    File as TdFileEnum, FileType, InputFile, InputMessageContent, Message as TdMessageEnum,
+    MessageContent, Messages, SupergroupFullInfo, Update, User as TdUserEnum,
 };
 use tdlib_rs::functions;
 use tdlib_rs::types::{
-    File as TdFile, FormattedText, InputFileLocal, InputMessageDocument, Message as TdMessage,
+    File as TdFile, FormattedText, InputFileId, InputFileLocal, InputMessageDocument,
+    InputMessageText, Message as TdMessage,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
 use tracing::{debug, info, warn};
 
 const TELEGRAM_MAX_DOCUMENT_BYTES: u64 = 2_000_000_000;
@@ -38,7 +40,94 @@ struct ClientRuntime {
     status: Arc<RwLock<AccountStatus>>,
     intent: Arc<RwLock<PendingAuthIntent>>,
     file_waiters: Arc<RwLock<HashMap<i32, mpsc::UnboundedSender<TdFile>>>>,
+    file_path_waiters: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<TdFile>>>>,
     send_waiters: Arc<RwLock<HashMap<i64, oneshot::Sender<std::result::Result<TdMessage, String>>>>>,
+    send_results: Arc<RwLock<HashMap<i64, std::result::Result<TdMessage, String>>>>,
+}
+
+fn normalize_local_path_key(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let trimmed = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn collect_path_keys(path: &Path) -> Vec<String> {
+    let mut keys = vec![normalize_local_path_key(path)];
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let canon_key = normalize_local_path_key(&canon);
+        if !keys.contains(&canon_key) {
+            keys.push(canon_key);
+        }
+    }
+    keys
+}
+
+fn emit_upload_progress_if_advanced(
+    file: &TdFile,
+    total_bytes: u64,
+    last_sent: &mut u64,
+    progress_tx: &mpsc::UnboundedSender<TransferProgress>,
+) {
+    let total = u64::try_from(file.size.max(file.expected_size))
+        .unwrap_or(total_bytes)
+        .max(total_bytes);
+    let uploaded = u64::try_from(file.remote.uploaded_size)
+        .unwrap_or(0)
+        .min(total);
+    if uploaded > *last_sent || file.remote.is_uploading_completed {
+        *last_sent = if file.remote.is_uploading_completed {
+            total
+        } else {
+            uploaded
+        };
+        let pct = if total > 0 {
+            ((*last_sent as f64 / total as f64) * 100.0 * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        tracing::info!(
+            target: "allmount::upload_diag",
+            event_type = "tdlib_upload_progress",
+            td_file_id = file.id,
+            transferred_bytes = *last_sent,
+            total_bytes = total,
+            percentage = pct,
+            is_uploading_active = file.remote.is_uploading_active,
+            is_uploading_completed = file.remote.is_uploading_completed,
+            "tdlib_upload_progress"
+        );
+        let _ = progress_tx.send(TransferProgress {
+            transferred_bytes: *last_sent,
+            total_bytes: total.max(1),
+        });
+    }
+}
+
+async fn cleanup_upload_registrations(
+    rt: &ClientRuntime,
+    file_ids: &[i32],
+    path_keys: &[String],
+    cancel_preliminary: bool,
+) {
+    {
+        let mut fw = rt.file_waiters.write().await;
+        for fid in file_ids {
+            fw.remove(fid);
+        }
+    }
+    if cancel_preliminary {
+        for fid in file_ids {
+            let _ = functions::cancel_preliminary_upload_file(*fid, rt.client_id).await;
+        }
+    }
+    let mut pw = rt.file_path_waiters.write().await;
+    for k in path_keys {
+        pw.remove(k);
+    }
 }
 
 pub struct TelegramProvider {
@@ -107,7 +196,9 @@ impl TelegramProvider {
             status: Arc::new(RwLock::new(AccountStatus::Connecting)),
             intent: Arc::new(RwLock::new(intent)),
             file_waiters: Arc::new(RwLock::new(HashMap::new())),
+            file_path_waiters: Arc::new(RwLock::new(HashMap::new())),
             send_waiters: Arc::new(RwLock::new(HashMap::new())),
+            send_results: Arc::new(RwLock::new(HashMap::new())),
         });
 
         self.clients
@@ -136,6 +227,7 @@ impl TelegramProvider {
             while let Some(update) = rx.recv().await {
                 match update {
                     Update::AuthorizationState(auth_update) => {
+                        info!(%account_id, state = ?auth_update.authorization_state, "TDLib authorization state");
                         Self::handle_auth_state(
                             account_id,
                             client_id,
@@ -156,6 +248,13 @@ impl TelegramProvider {
                         let tx_opt = rt_clone.file_waiters.read().await.get(&file.id).cloned();
                         if let Some(tx) = tx_opt {
                             let _ = tx.send(file);
+                        } else if !file.local.path.is_empty() {
+                            let key = normalize_local_path_key(Path::new(&file.local.path));
+                            let path_tx =
+                                rt_clone.file_path_waiters.read().await.get(&key).cloned();
+                            if let Some(tx) = path_tx {
+                                let _ = tx.send(file);
+                            }
                         }
                     }
                     Update::MessageSendSucceeded(succeeded) => {
@@ -166,6 +265,12 @@ impl TelegramProvider {
                             .remove(&succeeded.old_message_id);
                         if let Some(tx) = waiter {
                             let _ = tx.send(Ok(succeeded.message));
+                        } else {
+                            rt_clone
+                                .send_results
+                                .write()
+                                .await
+                                .insert(succeeded.old_message_id, Ok(succeeded.message));
                         }
                     }
                     Update::MessageSendFailed(failed) => {
@@ -174,11 +279,18 @@ impl TelegramProvider {
                             .write()
                             .await
                             .remove(&failed.old_message_id);
+                        let err = format!(
+                            "Telegram message send failed ({}): {}",
+                            failed.error.code, failed.error.message
+                        );
                         if let Some(tx) = waiter {
-                            let _ = tx.send(Err(format!(
-                                "Telegram message send failed ({}): {}",
-                                failed.error.code, failed.error.message
-                            )));
+                            let _ = tx.send(Err(err));
+                        } else {
+                            rt_clone
+                                .send_results
+                                .write()
+                                .await
+                                .insert(failed.old_message_id, Err(err));
                         }
                     }
                     _ => {}
@@ -474,8 +586,15 @@ impl TelegramProvider {
 
     pub async fn disconnect_account(&self, account_id: AccountId) -> Result<()> {
         if let Some(rt) = self.clients.write().await.remove(&account_id) {
-            let _ = functions::close(rt.client_id).await;
-            TdlibDispatcher::global().unregister_client(rt.client_id);
+            let client_id = rt.client_id;
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    functions::close(client_id),
+                )
+                .await;
+                TdlibDispatcher::global().unregister_client(client_id);
+            });
         }
         if let Some(acc) = self.account_snapshots.write().await.get_mut(&account_id) {
             acc.status = AccountStatus::Disconnected;
@@ -484,6 +603,21 @@ impl TelegramProvider {
                 .send(AllmountEvent::AccountUpdated(acc.clone()));
         }
         Ok(())
+    }
+
+    pub async fn purge_account_runtime(&self, account_id: AccountId) {
+        self.account_snapshots.write().await.remove(&account_id);
+        if let Some(rt) = self.clients.write().await.remove(&account_id) {
+            let client_id = rt.client_id;
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    functions::close(client_id),
+                )
+                .await;
+                TdlibDispatcher::global().unregister_client(client_id);
+            });
+        }
     }
 
     pub async fn logout_account(&self, account_id: AccountId) -> Result<()> {
@@ -498,6 +632,15 @@ impl TelegramProvider {
         self.account_snapshots.read().await.get(&account_id).cloned()
     }
 
+    pub async fn list_snapshots(&self) -> Vec<AccountRecord> {
+        self.account_snapshots
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect()
+    }
+
     async fn get_runtime(&self, account_id: AccountId) -> Result<Arc<ClientRuntime>> {
         self.clients
             .read()
@@ -507,6 +650,612 @@ impl TelegramProvider {
             .ok_or_else(|| {
                 AllmountError::Auth(format!("account {account_id} has no active TDLib client"))
             })
+    }
+
+    async fn send_text_message(
+        &self,
+        account_id: AccountId,
+        container_id: &str,
+        body: &str,
+    ) -> Result<TdMessage> {
+        let rt = self.get_runtime(account_id).await?;
+        let chat_id: i64 = container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
+        let content = InputMessageContent::InputMessageText(InputMessageText {
+            text: FormattedText {
+                text: body.to_string(),
+                entities: vec![],
+            },
+            link_preview_options: None,
+            clear_draft: false,
+        });
+        let TdMessageEnum::Message(temp_msg) =
+            functions::send_message(chat_id, None, None, None, content, rt.client_id)
+                .await
+                .map_err(|e| {
+                    AllmountError::Provider(format!("Telegram text message failed: {}", e.message))
+                })?;
+
+        let (done_tx, done_rx) = oneshot::channel();
+        if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+            let _ = done_tx.send(early);
+        } else {
+            rt.send_waiters.write().await.insert(temp_msg.id, done_tx);
+            if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+                if let Some(tx) = rt.send_waiters.write().await.remove(&temp_msg.id) {
+                    let _ = tx.send(early);
+                }
+            }
+        }
+        let final_msg = match done_rx.await {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err_msg)) => return Err(AllmountError::Provider(err_msg)),
+            Err(_) => {
+                return Err(AllmountError::Provider(
+                    "Telegram send confirmation channel closed".into(),
+                ))
+            }
+        };
+        rt.send_waiters.write().await.remove(&temp_msg.id);
+        Ok(final_msg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_file_internal(
+        &self,
+        account_id: AccountId,
+        container_id: &str,
+        local_path: &Path,
+        remote_file_name: &str,
+        caption_metadata: &str,
+        progress_tx: mpsc::UnboundedSender<TransferProgress>,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Result<RemoteFileRef> {
+        if cancel_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+            return Err(AllmountError::Cancelled);
+        }
+        let rt = self.get_runtime(account_id).await?;
+        let chat_id: i64 = container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
+        let metadata = tokio::fs::metadata(local_path).await?;
+        if metadata.len() > TELEGRAM_MAX_DOCUMENT_BYTES {
+            return Err(AllmountError::Provider(format!(
+                "file size ({} bytes) exceeds Telegram single-document limit (~2 GB)",
+                metadata.len()
+            )));
+        }
+        if metadata.len() == 0 {
+            return Err(AllmountError::Provider(
+                "Telegram does not accept 0-byte document uploads; empty files stay metadata-only"
+                    .into(),
+            ));
+        }
+
+        // Ensure TDLib receives the exact user-visible filename (never staging/*.tmp or cache UUID).
+        let clean_name = Path::new(remote_file_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file.bin");
+        let mut temp_alias_dir: Option<std::path::PathBuf> = None;
+        let upload_source_path = if local_path.file_name().and_then(|s| s.to_str()) == Some(clean_name)
+        {
+            local_path.to_path_buf()
+        } else {
+            let alias_dir = self
+                .paths
+                .staging_dir
+                .join(format!("up_{}", uuid::Uuid::new_v4()));
+            tokio::fs::create_dir_all(&alias_dir).await?;
+            let alias_path = alias_dir.join(clean_name);
+            if tokio::fs::hard_link(local_path, &alias_path).await.is_err() {
+                tokio::fs::copy(local_path, &alias_path).await?;
+            }
+            temp_alias_dir = Some(alias_dir);
+            alias_path
+        };
+
+        let _ = functions::get_chat(chat_id, rt.client_id).await;
+
+        let total_bytes = metadata.len();
+        let (file_tx, mut file_rx) = mpsc::unbounded_channel();
+        let path_keys = collect_path_keys(&upload_source_path);
+        {
+            let mut pmap = rt.file_path_waiters.write().await;
+            for k in &path_keys {
+                pmap.insert(k.clone(), file_tx.clone());
+            }
+        }
+
+        let upload_path_str = upload_source_path.to_string_lossy().to_string();
+        let pre_file = match functions::preliminary_upload_file(
+            InputFile::Local(InputFileLocal {
+                path: upload_path_str.clone(),
+            }),
+            Some(FileType::Document),
+            32,
+            rt.client_id,
+        )
+        .await
+        {
+            Ok(TdFileEnum::File(f)) => {
+                rt.file_waiters.write().await.insert(f.id, file_tx.clone());
+                tracing::info!(
+                    target: "allmount::upload_diag",
+                    event_type = "tdlib_pre_upload_init",
+                    td_file_id = f.id,
+                    total_bytes = total_bytes,
+                    uploaded_size = f.remote.uploaded_size,
+                    is_uploading_active = f.remote.is_uploading_active,
+                    is_uploading_completed = f.remote.is_uploading_completed,
+                    "tdlib_pre_upload_init"
+                );
+                Some(f)
+            }
+            Err(err) => {
+                tracing::info!(
+                    target: "allmount::upload_diag",
+                    event_type = "tdlib_pre_upload_fallback",
+                    code = err.code,
+                    detail = %err.message,
+                    total_bytes = total_bytes,
+                    "tdlib_pre_upload_fallback"
+                );
+                None
+            }
+        };
+        let pre_file_id = pre_file.as_ref().map(|f| f.id);
+
+        let pre_ids: Vec<i32> = pre_file_id.into_iter().collect();
+
+        if cancel_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+            cleanup_upload_registrations(&rt, &pre_ids, &path_keys, true).await;
+            if let Some(dir) = temp_alias_dir {
+                let _ = tokio::fs::remove_dir_all(dir).await;
+            }
+            return Err(AllmountError::Cancelled);
+        }
+
+        let caption = if caption_metadata.trim().is_empty() {
+            None
+        } else {
+            Some(FormattedText {
+                text: caption_metadata.to_string(),
+                entities: vec![],
+            })
+        };
+        let mut temp_msg_opt = None;
+        let mut last_send_err = None;
+        let mut use_pre_file_id = pre_file_id.is_some();
+        for attempt in 1..=4 {
+            let input_doc = if use_pre_file_id {
+                if let Some(fid) = pre_file_id {
+                    InputFile::Id(InputFileId { id: fid })
+                } else {
+                    InputFile::Local(InputFileLocal {
+                        path: upload_path_str.clone(),
+                    })
+                }
+            } else {
+                InputFile::Local(InputFileLocal {
+                    path: upload_path_str.clone(),
+                })
+            };
+            let send_content = InputMessageContent::InputMessageDocument(InputMessageDocument {
+                document: input_doc,
+                thumbnail: None,
+                disable_content_type_detection: true,
+                caption: caption.clone(),
+            });
+            match functions::send_message(chat_id, None, None, None, send_content, rt.client_id).await
+            {
+                Ok(TdMessageEnum::Message(msg)) => {
+                    temp_msg_opt = Some(msg);
+                    break;
+                }
+                Err(e) => {
+                    let is_flood = e.code == 420 || e.code == 429 || e.message.contains("FLOOD_WAIT");
+                    if use_pre_file_id && !is_flood {
+                        tracing::info!(
+                            target: "allmount::upload_diag",
+                            event_type = "tdlib_send_id_fallback",
+                            code = e.code,
+                            detail = %e.message,
+                            "tdlib_send_id_fallback"
+                        );
+                        use_pre_file_id = false;
+                        if let Some(fid) = pre_file_id {
+                            let _ = functions::cancel_preliminary_upload_file(fid, rt.client_id).await;
+                        }
+                        last_send_err = Some(e);
+                        continue;
+                    }
+                    if is_flood && attempt < 4 {
+                        let wait_secs = e
+                            .message
+                            .split(|c: char| !c.is_ascii_digit())
+                            .filter_map(|s| s.parse::<u64>().ok())
+                            .last()
+                            .unwrap_or(2)
+                            .clamp(1, 10);
+                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                        if cancel_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+                            cleanup_upload_registrations(&rt, &pre_ids, &path_keys, true).await;
+                            if let Some(dir) = temp_alias_dir {
+                                let _ = tokio::fs::remove_dir_all(dir).await;
+                            }
+                            return Err(AllmountError::Cancelled);
+                        }
+                        continue;
+                    }
+                    last_send_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let temp_msg = match temp_msg_opt {
+            Some(m) => m,
+            None => {
+                cleanup_upload_registrations(&rt, &pre_ids, &path_keys, true).await;
+                if let Some(dir) = temp_alias_dir {
+                    let _ = tokio::fs::remove_dir_all(dir).await;
+                }
+                let msg = last_send_err
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "unknown TDLib error".into());
+                return Err(AllmountError::Provider(format!(
+                    "Telegram upload initiation failed: {msg}"
+                )));
+            }
+        };
+
+        let temp_doc = extract_document_from_message(&temp_msg);
+        let temp_file_id = temp_doc.as_ref().map(|d| d.document.id);
+        let mut tracked_file_ids: Vec<i32> = Vec::new();
+        if let Some(fid) = pre_file_id {
+            tracked_file_ids.push(fid);
+        }
+        if let Some(fid) = temp_file_id {
+            if !tracked_file_ids.contains(&fid) {
+                rt.file_waiters.write().await.insert(fid, file_tx.clone());
+                tracked_file_ids.push(fid);
+            }
+        }
+        let initial_uploaded = temp_doc
+            .as_ref()
+            .map(|d| {
+                if d.document.remote.is_uploading_completed {
+                    total_bytes
+                } else {
+                    u64::try_from(d.document.remote.uploaded_size)
+                        .unwrap_or(0)
+                        .min(total_bytes)
+                }
+            })
+            .max(pre_file.as_ref().map(|f| {
+                if f.remote.is_uploading_completed {
+                    total_bytes
+                } else {
+                    u64::try_from(f.remote.uploaded_size)
+                        .unwrap_or(0)
+                        .min(total_bytes)
+                }
+            }))
+            .unwrap_or(0);
+        let _ = progress_tx.send(TransferProgress {
+            transferred_bytes: initial_uploaded,
+            total_bytes: total_bytes.max(1),
+        });
+        tracing::info!(
+            target: "allmount::upload_diag",
+            event_type = "tdlib_send_message_init",
+            pre_file_id = ?pre_file_id,
+            temp_file_id = ?temp_file_id,
+            sending_pending = temp_msg.sending_state.is_some(),
+            transferred_bytes = initial_uploaded,
+            total_bytes = total_bytes,
+            "tdlib_send_message_init"
+        );
+
+        let final_msg = if temp_msg.sending_state.is_none() {
+            cleanup_upload_registrations(&rt, &tracked_file_ids, &path_keys, false).await;
+            temp_msg
+        } else {
+            let (done_tx, done_rx) = oneshot::channel();
+            if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+                let _ = done_tx.send(early);
+            } else {
+                rt.send_waiters.write().await.insert(temp_msg.id, done_tx);
+                if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+                    if let Some(tx) = rt.send_waiters.write().await.remove(&temp_msg.id) {
+                        let _ = tx.send(early);
+                    }
+                }
+            }
+
+            let send_waiters = Arc::clone(&rt.send_waiters);
+            let temp_msg_id = temp_msg.id;
+            let client_id = rt.client_id;
+            let mut poll_ids = tracked_file_ids.clone();
+            let cleanup_keys = path_keys.clone();
+            let rt_for_wait = Arc::clone(&rt);
+
+            let confirmed = tokio::select! {
+                res = done_rx => {
+                    cleanup_upload_registrations(&rt_for_wait, &poll_ids, &cleanup_keys, false).await;
+                    match res {
+                        Ok(Ok(msg)) => msg,
+                        Ok(Err(err_msg)) => {
+                            if let Some(dir) = temp_alias_dir {
+                                let _ = tokio::fs::remove_dir_all(dir).await;
+                            }
+                            return Err(AllmountError::Provider(err_msg));
+                        }
+                        Err(_) => {
+                            if let Some(dir) = temp_alias_dir {
+                                let _ = tokio::fs::remove_dir_all(dir).await;
+                            }
+                            return Err(AllmountError::Provider("upload confirmation channel closed".into()));
+                        }
+                    }
+                }
+                _ = async {
+                    match cancel_rx.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    cleanup_upload_registrations(&rt_for_wait, &poll_ids, &cleanup_keys, true).await;
+                    send_waiters.write().await.remove(&temp_msg_id);
+                    let _ = functions::delete_messages(chat_id, vec![temp_msg_id], true, client_id).await;
+                    if let Some(dir) = temp_alias_dir {
+                        let _ = tokio::fs::remove_dir_all(dir).await;
+                    }
+                    return Err(AllmountError::Cancelled);
+                }
+                _ = async {
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(80));
+                    let mut last_sent: u64 = initial_uploaded;
+                    loop {
+                        tokio::select! {
+                            maybe_file = file_rx.recv() => {
+                                if let Some(file) = maybe_file {
+                                    if !poll_ids.contains(&file.id) {
+                                        poll_ids.push(file.id);
+                                    }
+                                    emit_upload_progress_if_advanced(
+                                        &file,
+                                        total_bytes,
+                                        &mut last_sent,
+                                        &progress_tx,
+                                    );
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                            _ = ticker.tick() => {
+                                for &fid in &poll_ids {
+                                    if let Ok(TdFileEnum::File(file)) = functions::get_file(fid, client_id).await {
+                                        emit_upload_progress_if_advanced(
+                                            &file,
+                                            total_bytes,
+                                            &mut last_sent,
+                                            &progress_tx,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } => unreachable!(),
+            };
+            send_waiters.write().await.remove(&temp_msg_id);
+            confirmed
+        };
+        if let Some(dir) = temp_alias_dir {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+
+        let doc = extract_document_from_message(&final_msg).ok_or_else(|| {
+            AllmountError::Provider("uploaded Telegram message did not contain a document".into())
+        })?;
+        tracing::info!(
+            target: "allmount::upload_diag",
+            event_type = "tdlib_upload_confirmed",
+            final_msg_id = final_msg.id,
+            td_file_id = doc.document.id,
+            transferred_bytes = total_bytes,
+            total_bytes = total_bytes,
+            remote_size = doc.document.size.max(doc.document.expected_size),
+            "tdlib_upload_confirmed"
+        );
+        let _ = progress_tx.send(TransferProgress {
+            transferred_bytes: total_bytes,
+            total_bytes,
+        });
+
+        Ok(RemoteFileRef {
+            message_id: final_msg.id,
+            file_id: doc.document.remote.id.clone(),
+            unique_id: doc.document.remote.unique_id.clone(),
+            size_bytes: u64::try_from(doc.document.size.max(doc.document.expected_size))
+                .unwrap_or(total_bytes),
+            file_name: doc.file_name,
+        })
+    }
+
+    async fn download_file_internal(
+        &self,
+        account_id: AccountId,
+        container_id: &str,
+        remote_ref: &RemoteFileRef,
+        destination_path: &Path,
+        progress_tx: mpsc::UnboundedSender<TransferProgress>,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Result<()> {
+        if cancel_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+            return Err(AllmountError::Cancelled);
+        }
+        let rt = self.get_runtime(account_id).await?;
+        let chat_id: i64 = container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
+
+        // Fetch fresh message metadata so TDLib has an active local file handle.
+        let TdMessageEnum::Message(msg) =
+            functions::get_message(chat_id, remote_ref.message_id, rt.client_id)
+                .await
+                .map_err(|e| {
+                    AllmountError::Provider(format!(
+                        "failed to fetch Telegram message {}: {}",
+                        remote_ref.message_id, e.message
+                    ))
+                })?;
+
+        if let MessageContent::MessageText(text_msg) = &msg.content {
+            if let Some(manifest_json) = text_msg
+                .text
+                .text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("allmount-manifest:v1:"))
+            {
+                if let Some(parent) = destination_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(destination_path, manifest_json.as_bytes()).await?;
+                let _ = progress_tx.send(TransferProgress {
+                    transferred_bytes: remote_ref.size_bytes.max(manifest_json.len() as u64),
+                    total_bytes: remote_ref.size_bytes.max(manifest_json.len() as u64),
+                });
+                return Ok(());
+            }
+        }
+
+        let doc = extract_document_from_message(&msg).ok_or_else(|| {
+            AllmountError::Provider("Telegram message does not contain a document".into())
+        })?;
+        let td_file_id = doc.document.id;
+        let expected_total = u64::try_from(doc.document.size.max(doc.document.expected_size))
+            .unwrap_or(remote_ref.size_bytes);
+
+        if doc.document.local.is_downloading_completed
+            && !doc.document.local.path.is_empty()
+            && Path::new(&doc.document.local.path).exists()
+        {
+            if let Some(parent) = destination_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::copy(&doc.document.local.path, destination_path).await?;
+            let _ = progress_tx.send(TransferProgress {
+                transferred_bytes: expected_total,
+                total_bytes: expected_total,
+            });
+            return Ok(());
+        }
+
+        let (file_tx, mut file_rx) = mpsc::unbounded_channel();
+        rt.file_waiters.write().await.insert(td_file_id, file_tx);
+
+        let TdFileEnum::File(initial_file) =
+            functions::download_file(td_file_id, 32, 0, 0, false, rt.client_id)
+                .await
+                .map_err(|e| {
+                    AllmountError::Provider(format!("Telegram download failed: {}", e.message))
+                })?;
+
+        let mut completed_path: Option<String> = if initial_file.local.is_downloading_completed
+            && !initial_file.local.path.is_empty()
+        {
+            Some(initial_file.local.path)
+        } else {
+            None
+        };
+
+        if completed_path.is_none() {
+            let initial_downloaded = u64::try_from(initial_file.local.downloaded_size)
+                .unwrap_or(0)
+                .min(expected_total);
+            if initial_downloaded > 0 {
+                let _ = progress_tx.send(TransferProgress {
+                    transferred_bytes: initial_downloaded,
+                    total_bytes: expected_total.max(1),
+                });
+            }
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(80));
+            let mut last_sent: u64 = initial_downloaded;
+            loop {
+                tokio::select! {
+                    maybe_file = file_rx.recv() => {
+                        let Some(file) = maybe_file else { break; };
+                        let total = u64::try_from(file.size.max(file.expected_size))
+                            .unwrap_or(expected_total)
+                            .max(expected_total);
+                        let downloaded = u64::try_from(file.local.downloaded_size).unwrap_or(0).min(total);
+                        if downloaded > last_sent || file.local.is_downloading_completed {
+                            last_sent = if file.local.is_downloading_completed { total } else { downloaded };
+                            let _ = progress_tx.send(TransferProgress {
+                                transferred_bytes: last_sent,
+                                total_bytes: total.max(1),
+                            });
+                        }
+                        if file.local.is_downloading_completed && !file.local.path.is_empty() {
+                            completed_path = Some(file.local.path);
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if let Ok(TdFileEnum::File(file)) = functions::get_file(td_file_id, rt.client_id).await {
+                            let total = u64::try_from(file.size.max(file.expected_size))
+                                .unwrap_or(expected_total)
+                                .max(expected_total);
+                            let downloaded = u64::try_from(file.local.downloaded_size).unwrap_or(0).min(total);
+                            if downloaded > last_sent || file.local.is_downloading_completed {
+                                last_sent = if file.local.is_downloading_completed { total } else { downloaded };
+                                let _ = progress_tx.send(TransferProgress {
+                                    transferred_bytes: last_sent,
+                                    total_bytes: total.max(1),
+                                });
+                            }
+                            if file.local.is_downloading_completed && !file.local.path.is_empty() {
+                                completed_path = Some(file.local.path);
+                                break;
+                            }
+                        }
+                    }
+                    _ = async {
+                        match cancel_rx.as_mut() {
+                            Some(rx) => {
+                                let _ = rx.changed().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        rt.file_waiters.write().await.remove(&td_file_id);
+                        let _ = functions::cancel_download_file(td_file_id, false, rt.client_id).await;
+                        return Err(AllmountError::Cancelled);
+                    }
+                }
+            }
+        }
+
+        rt.file_waiters.write().await.remove(&td_file_id);
+
+        let local_src = completed_path.ok_or_else(|| {
+            AllmountError::Provider("Telegram download ended without completed local file".into())
+        })?;
+        if let Some(parent) = destination_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::copy(&local_src, destination_path).await?;
+        let _ = progress_tx.send(TransferProgress {
+            transferred_bytes: expected_total,
+            total_bytes: expected_total,
+        });
+        Ok(())
     }
 }
 
@@ -575,107 +1324,337 @@ impl StorageProvider for TelegramProvider {
         Ok(chat.id.to_string())
     }
 
+    async fn ensure_folder_container(
+        &self,
+        account_id: AccountId,
+        drive_container_id: &str,
+        drive_name: &str,
+        logical_path: &str,
+        folder_name: &str,
+    ) -> Result<Option<String>> {
+        if let Ok(existing_folders) = self
+            .discover_folder_containers(account_id, drive_container_id)
+            .await
+        {
+            if let Some(found) = existing_folders
+                .into_iter()
+                .find(|f| f.logical_path.eq_ignore_ascii_case(logical_path))
+            {
+                return Ok(Some(found.container_id));
+            }
+        }
+        let rt = self.get_runtime(account_id).await?;
+        let title = format!("{drive_name} · {folder_name}");
+        let meta = serde_json::json!({
+            "drive": drive_container_id,
+            "path": logical_path,
+            "folder": folder_name,
+        });
+        let description = format!("allmount:folder_v1:{meta}");
+        match functions::create_new_supergroup_chat(
+            title,
+            false,
+            true,
+            description,
+            None,
+            0,
+            false,
+            rt.client_id,
+        )
+        .await
+        {
+            Ok(Chat::Chat(chat)) => Ok(Some(chat.id.to_string())),
+            Err(err) => {
+                warn!(
+                    %account_id,
+                    %logical_path,
+                    code = err.code,
+                    message = %err.message,
+                    "Could not create dedicated private channel for folder; falling back to drive channel"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    async fn create_folder_marker(
+        &self,
+        account_id: AccountId,
+        drive_container_id: &str,
+        logical_path: &str,
+        folder_container_id: Option<&str>,
+    ) -> Result<Option<i64>> {
+        // When a dedicated Telegram channel exists for this folder, its channel description
+        // already stores the drive/path metadata invisibly — avoid posting text logs in feed.
+        if folder_container_id.is_some() {
+            return Ok(None);
+        }
+        let payload = serde_json::json!({
+            "path": logical_path,
+            "folder": true,
+            "channel": folder_container_id,
+        });
+        let body = format!("Folder: {logical_path}\nallmount:v1:{payload}");
+        match self
+            .send_text_message(account_id, drive_container_id, &body)
+            .await
+        {
+            Ok(msg) => Ok(Some(msg.id)),
+            Err(err) => {
+                warn!(%account_id, %logical_path, %err, "Failed to save fallback folder marker to Telegram");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn upload_text_entry(
+        &self,
+        account_id: AccountId,
+        container_id: &str,
+        remote_file_name: &str,
+        size_bytes: u64,
+        body: &str,
+    ) -> Result<Option<RemoteFileRef>> {
+        let msg = self.send_text_message(account_id, container_id, body).await?;
+        Ok(Some(RemoteFileRef {
+            message_id: msg.id,
+            file_id: format!("text:{}", msg.id),
+            unique_id: format!("text_msg_{}", msg.id),
+            size_bytes,
+            file_name: remote_file_name.to_string(),
+        }))
+    }
+
+    async fn discover_drive_containers(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Vec<DiscoveredContainer>> {
+        let rt = self.get_runtime(account_id).await?;
+        let chat_ids = load_all_channel_ids(rt.client_id).await?;
+
+        let mut discovered = Vec::new();
+        for chat_id in chat_ids {
+            if let Ok(Chat::Chat(chat)) = functions::get_chat(chat_id, rt.client_id).await {
+                if matches!(chat.r#type, ChatType::Supergroup(ref sg) if sg.is_channel) {
+                    if let Some(drive_name) = chat.title.strip_prefix("ALLMOUNT · ") {
+                        let clean = drive_name.trim();
+                        if !clean.is_empty() {
+                            discovered.push(DiscoveredContainer {
+                                container_id: chat.id.to_string(),
+                                name: clean.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(discovered)
+    }
+
+    async fn discover_folder_containers(
+        &self,
+        account_id: AccountId,
+        drive_container_id: &str,
+    ) -> Result<Vec<DiscoveredFolder>> {
+        let rt = self.get_runtime(account_id).await?;
+        let chat_ids = load_all_channel_ids(rt.client_id).await?;
+
+        let mut folders = Vec::new();
+        for chat_id in chat_ids {
+            if let Ok(Chat::Chat(chat)) = functions::get_chat(chat_id, rt.client_id).await {
+                if let ChatType::Supergroup(ref sg) = chat.r#type {
+                    if !sg.is_channel {
+                        continue;
+                    }
+                    if let Ok(SupergroupFullInfo::SupergroupFullInfo(info)) =
+                        functions::get_supergroup_full_info(sg.supergroup_id, rt.client_id).await
+                    {
+                        if let Some(json_str) = info.description.trim().strip_prefix("allmount:folder_v1:") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                                let matches_drive = v
+                                    .get("drive")
+                                    .and_then(|s| s.as_str())
+                                    .map(|d| d == drive_container_id)
+                                    .unwrap_or(false);
+                                if !matches_drive {
+                                    continue;
+                                }
+                                if let Some(logical_path) = v.get("path").and_then(|s| s.as_str()) {
+                                    let name = v
+                                        .get("folder")
+                                        .and_then(|s| s.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| logical_path.rsplit('/').next())
+                                        .unwrap_or("Folder")
+                                        .to_string();
+                                    folders.push(DiscoveredFolder {
+                                        container_id: chat.id.to_string(),
+                                        logical_path: logical_path.to_string(),
+                                        name,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(folders)
+    }
+
+    async fn update_remote_metadata(
+        &self,
+        account_id: AccountId,
+        container_id: &str,
+        message_id: i64,
+        caption_metadata: &str,
+    ) -> Result<()> {
+        let rt = self.get_runtime(account_id).await?;
+        let chat_id: i64 = container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
+        if let Ok(TdMessageEnum::Message(msg)) =
+            functions::get_message(chat_id, message_id, rt.client_id).await
+        {
+            if let MessageContent::MessageText(existing_text) = &msg.content {
+                let mut updated = caption_metadata.to_string();
+                if let Some(manifest_line) = existing_text
+                    .text
+                    .text
+                    .lines()
+                    .find(|l| l.trim().starts_with("allmount-manifest:v1:"))
+                {
+                    updated.push('\n');
+                    updated.push_str(manifest_line.trim());
+                }
+                let content = InputMessageContent::InputMessageText(InputMessageText {
+                    text: FormattedText {
+                        text: updated,
+                        entities: vec![],
+                    },
+                    link_preview_options: None,
+                    clear_draft: false,
+                });
+                functions::edit_message_text(chat_id, message_id, content, rt.client_id)
+                    .await
+                    .map_err(|e| {
+                        AllmountError::Provider(format!(
+                            "failed to update remote text metadata for message {message_id}: {}",
+                            e.message
+                        ))
+                    })?;
+                return Ok(());
+            }
+        }
+        functions::edit_message_caption(
+            chat_id,
+            message_id,
+            Some(FormattedText {
+                text: caption_metadata.to_string(),
+                entities: vec![],
+            }),
+            false,
+            rt.client_id,
+        )
+        .await
+        .map_err(|e| {
+            AllmountError::Provider(format!(
+                "failed to update remote metadata for message {message_id}: {}",
+                e.message
+            ))
+        })?;
+        Ok(())
+    }
+
+    async fn rename_folder_container(
+        &self,
+        account_id: AccountId,
+        folder_container_id: &str,
+        new_title: &str,
+    ) -> Result<()> {
+        let rt = self.get_runtime(account_id).await?;
+        let chat_id: i64 = folder_container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
+        if let Err(err) = functions::set_chat_title(chat_id, new_title.to_string(), rt.client_id).await {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            functions::set_chat_title(chat_id, new_title.to_string(), rt.client_id)
+                .await
+                .map_err(|_| {
+                    AllmountError::Provider(format!(
+                        "failed to rename Telegram channel {chat_id}: {}",
+                        err.message
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn update_folder_container_meta(
+        &self,
+        account_id: AccountId,
+        folder_container_id: &str,
+        drive_container_id: &str,
+        logical_path: &str,
+        folder_name: &str,
+        new_title: &str,
+    ) -> Result<()> {
+        self.rename_folder_container(account_id, folder_container_id, new_title)
+            .await?;
+        let rt = self.get_runtime(account_id).await?;
+        if let Ok(chat_id) = folder_container_id.parse::<i64>() {
+            let meta = serde_json::json!({
+                "drive": drive_container_id,
+                "path": logical_path,
+                "folder": folder_name,
+            });
+            let desc = format!("allmount:folder_v1:{meta}");
+            let _ = functions::set_chat_description(chat_id, desc, rt.client_id).await;
+        }
+        Ok(())
+    }
+
     async fn upload_file(
         &self,
         account_id: AccountId,
         container_id: &str,
         local_path: &Path,
-        _remote_file_name: &str,
+        remote_file_name: &str,
         caption_metadata: &str,
         progress_tx: mpsc::UnboundedSender<TransferProgress>,
     ) -> Result<RemoteFileRef> {
-        let rt = self.get_runtime(account_id).await?;
-        let chat_id: i64 = container_id
-            .parse()
-            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
-        let metadata = tokio::fs::metadata(local_path).await?;
-        if metadata.len() > TELEGRAM_MAX_DOCUMENT_BYTES {
-            return Err(AllmountError::Provider(format!(
-                "file size ({} bytes) exceeds Telegram single-document limit (~2 GB)",
-                metadata.len()
-            )));
-        }
-        if metadata.len() == 0 {
-            return Err(AllmountError::Provider(
-                "Telegram does not accept 0-byte document uploads; empty files stay metadata-only"
-                    .into(),
-            ));
-        }
+        self.upload_file_internal(
+            account_id,
+            container_id,
+            local_path,
+            remote_file_name,
+            caption_metadata,
+            progress_tx,
+            None,
+        )
+        .await
+    }
 
-        let content = InputMessageContent::InputMessageDocument(InputMessageDocument {
-            document: InputFile::Local(InputFileLocal {
-                path: local_path.to_string_lossy().to_string(),
-            }),
-            thumbnail: None,
-            disable_content_type_detection: true,
-            caption: Some(FormattedText {
-                text: caption_metadata.to_string(),
-                entities: vec![],
-            }),
-        });
-
-        let TdMessageEnum::Message(temp_msg) =
-            functions::send_message(chat_id, None, None, None, content, rt.client_id)
-                .await
-                .map_err(|e| {
-                    AllmountError::Provider(format!("Telegram upload initiation failed: {}", e.message))
-                })?;
-
-        let temp_file_id = extract_document_from_message(&temp_msg).map(|d| d.document.id);
-        let (done_tx, done_rx) = oneshot::channel();
-        rt.send_waiters.write().await.insert(temp_msg.id, done_tx);
-
-        let (file_tx, mut file_rx) = mpsc::unbounded_channel();
-        if let Some(fid) = temp_file_id {
-            rt.file_waiters.write().await.insert(fid, file_tx);
-        }
-
-        let total_bytes = metadata.len();
-        let file_waiters = Arc::clone(&rt.file_waiters);
-        let send_waiters = Arc::clone(&rt.send_waiters);
-        let temp_msg_id = temp_msg.id;
-
-        let final_msg = tokio::select! {
-            res = done_rx => {
-                if let Some(fid) = temp_file_id {
-                    file_waiters.write().await.remove(&fid);
-                }
-                match res {
-                    Ok(Ok(msg)) => msg,
-                    Ok(Err(err_msg)) => return Err(AllmountError::Provider(err_msg)),
-                    Err(_) => return Err(AllmountError::Provider("upload confirmation channel closed".into())),
-                }
-            }
-            _ = async {
-                while let Some(file) = file_rx.recv().await {
-                    let uploaded = u64::try_from(file.remote.uploaded_size).unwrap_or(0);
-                    let total = u64::try_from(file.size.max(file.expected_size)).unwrap_or(total_bytes);
-                    let _ = progress_tx.send(TransferProgress {
-                        transferred_bytes: uploaded.min(total),
-                        total_bytes: total.max(1),
-                    });
-                }
-                std::future::pending::<()>().await
-            } => unreachable!(),
-        };
-        send_waiters.write().await.remove(&temp_msg_id);
-
-        let doc = extract_document_from_message(&final_msg).ok_or_else(|| {
-            AllmountError::Provider("uploaded Telegram message did not contain a document".into())
-        })?;
-        let _ = progress_tx.send(TransferProgress {
-            transferred_bytes: total_bytes,
-            total_bytes,
-        });
-
-        Ok(RemoteFileRef {
-            message_id: final_msg.id,
-            file_id: doc.document.remote.id.clone(),
-            unique_id: doc.document.remote.unique_id.clone(),
-            size_bytes: u64::try_from(doc.document.size.max(doc.document.expected_size))
-                .unwrap_or(total_bytes),
-            file_name: doc.file_name,
-        })
+    async fn upload_file_cancellable(
+        &self,
+        account_id: AccountId,
+        container_id: &str,
+        local_path: &Path,
+        remote_file_name: &str,
+        caption_metadata: &str,
+        progress_tx: mpsc::UnboundedSender<TransferProgress>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<RemoteFileRef> {
+        self.upload_file_internal(
+            account_id,
+            container_id,
+            local_path,
+            remote_file_name,
+            caption_metadata,
+            progress_tx,
+            Some(cancel_rx),
+        )
+        .await
     }
 
     async fn download_file(
@@ -686,92 +1665,35 @@ impl StorageProvider for TelegramProvider {
         destination_path: &Path,
         progress_tx: mpsc::UnboundedSender<TransferProgress>,
     ) -> Result<()> {
-        let rt = self.get_runtime(account_id).await?;
-        let chat_id: i64 = container_id
-            .parse()
-            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
+        self.download_file_internal(
+            account_id,
+            container_id,
+            remote_ref,
+            destination_path,
+            progress_tx,
+            None,
+        )
+        .await
+    }
 
-        // Fetch fresh message metadata so TDLib has an active local file handle.
-        let TdMessageEnum::Message(msg) =
-            functions::get_message(chat_id, remote_ref.message_id, rt.client_id)
-                .await
-                .map_err(|e| {
-                    AllmountError::Provider(format!(
-                        "failed to fetch Telegram message {}: {}",
-                        remote_ref.message_id, e.message
-                    ))
-                })?;
-
-        let doc = extract_document_from_message(&msg).ok_or_else(|| {
-            AllmountError::Provider("Telegram message does not contain a document".into())
-        })?;
-        let td_file_id = doc.document.id;
-        let expected_total = u64::try_from(doc.document.size.max(doc.document.expected_size))
-            .unwrap_or(remote_ref.size_bytes);
-
-        if doc.document.local.is_downloading_completed
-            && !doc.document.local.path.is_empty()
-            && Path::new(&doc.document.local.path).exists()
-        {
-            if let Some(parent) = destination_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::copy(&doc.document.local.path, destination_path).await?;
-            let _ = progress_tx.send(TransferProgress {
-                transferred_bytes: expected_total,
-                total_bytes: expected_total,
-            });
-            return Ok(());
-        }
-
-        let (file_tx, mut file_rx) = mpsc::unbounded_channel();
-        rt.file_waiters.write().await.insert(td_file_id, file_tx);
-
-        let TdFileEnum::File(initial_file) =
-            functions::download_file(td_file_id, 32, 0, 0, false, rt.client_id)
-                .await
-                .map_err(|e| {
-                    AllmountError::Provider(format!("Telegram download failed: {}", e.message))
-                })?;
-
-        let mut completed_path: Option<String> = if initial_file.local.is_downloading_completed
-            && !initial_file.local.path.is_empty()
-        {
-            Some(initial_file.local.path)
-        } else {
-            None
-        };
-
-        if completed_path.is_none() {
-            while let Some(file) = file_rx.recv().await {
-                let downloaded = u64::try_from(file.local.downloaded_size).unwrap_or(0);
-                let total =
-                    u64::try_from(file.size.max(file.expected_size)).unwrap_or(expected_total);
-                let _ = progress_tx.send(TransferProgress {
-                    transferred_bytes: downloaded.min(total),
-                    total_bytes: total.max(1),
-                });
-                if file.local.is_downloading_completed && !file.local.path.is_empty() {
-                    completed_path = Some(file.local.path);
-                    break;
-                }
-            }
-        }
-
-        rt.file_waiters.write().await.remove(&td_file_id);
-
-        let local_src = completed_path.ok_or_else(|| {
-            AllmountError::Provider("Telegram download ended without completed local file".into())
-        })?;
-        if let Some(parent) = destination_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::copy(&local_src, destination_path).await?;
-        let _ = progress_tx.send(TransferProgress {
-            transferred_bytes: expected_total,
-            total_bytes: expected_total,
-        });
-        Ok(())
+    async fn download_file_cancellable(
+        &self,
+        account_id: AccountId,
+        container_id: &str,
+        remote_ref: &RemoteFileRef,
+        destination_path: &Path,
+        progress_tx: mpsc::UnboundedSender<TransferProgress>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.download_file_internal(
+            account_id,
+            container_id,
+            remote_ref,
+            destination_path,
+            progress_tx,
+            Some(cancel_rx),
+        )
+        .await
     }
 
     async fn delete_remote_file(
@@ -795,6 +1717,113 @@ impl StorageProvider for TelegramProvider {
         Ok(())
     }
 
+    async fn delete_folder_container(
+        &self,
+        account_id: AccountId,
+        folder_container_id: &str,
+    ) -> Result<()> {
+        let rt = self.get_runtime(account_id).await?;
+        let chat_id: i64 = folder_container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
+        let _ = functions::get_chat(chat_id, rt.client_id).await;
+        if let Err(err) = functions::delete_chat(chat_id, rt.client_id).await {
+            let _ = functions::set_chat_description(chat_id, String::new(), rt.client_id).await;
+            let _ = functions::delete_chat_history(chat_id, true, true, rt.client_id).await;
+            functions::leave_chat(chat_id, rt.client_id)
+                .await
+                .map_err(|e2| {
+                    AllmountError::Provider(format!(
+                        "failed to remove Telegram folder channel {chat_id}: {} / {}",
+                        err.message, e2.message
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn move_remote_file(
+        &self,
+        account_id: AccountId,
+        from_container_id: &str,
+        to_container_id: &str,
+        message_id: i64,
+    ) -> Result<Option<RemoteFileRef>> {
+        if from_container_id == to_container_id {
+            return Ok(None);
+        }
+        let rt = self.get_runtime(account_id).await?;
+        let from_chat_id: i64 = from_container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid source Telegram channel id".into()))?;
+        let to_chat_id: i64 = to_container_id
+            .parse()
+            .map_err(|_| AllmountError::InvalidInput("invalid target Telegram channel id".into()))?;
+
+        let _ = functions::get_chat(from_chat_id, rt.client_id).await;
+        let _ = functions::get_chat(to_chat_id, rt.client_id).await;
+
+        let Messages::Messages(forwarded) = functions::forward_messages(
+            to_chat_id,
+            None,
+            from_chat_id,
+            vec![message_id],
+            None,
+            true,
+            false,
+            rt.client_id,
+        )
+        .await
+        .map_err(|e| AllmountError::Provider(format!("Telegram move failed: {}", e.message)))?;
+
+        let Some(temp_msg) = forwarded.messages.into_iter().flatten().next() else {
+            return Ok(None);
+        };
+        let final_msg = if temp_msg.sending_state.is_none() {
+            temp_msg
+        } else {
+            let (done_tx, done_rx) = oneshot::channel();
+            if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+                let _ = done_tx.send(early);
+            } else {
+                rt.send_waiters.write().await.insert(temp_msg.id, done_tx);
+                if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+                    if let Some(tx) = rt.send_waiters.write().await.remove(&temp_msg.id) {
+                        let _ = tx.send(early);
+                    }
+                }
+            }
+            let msg = match tokio::time::timeout(std::time::Duration::from_secs(20), done_rx).await {
+                Ok(Ok(Ok(m))) => m,
+                _ => {
+                    rt.send_waiters.write().await.remove(&temp_msg.id);
+                    return Ok(None);
+                }
+            };
+            rt.send_waiters.write().await.remove(&temp_msg.id);
+            msg
+        };
+
+        let _ = functions::delete_messages(from_chat_id, vec![message_id], true, rt.client_id).await;
+        if let Some(doc) = extract_document_from_message(&final_msg) {
+            return Ok(Some(RemoteFileRef {
+                message_id: final_msg.id,
+                file_id: doc.document.remote.id.clone(),
+                unique_id: doc.document.remote.unique_id.clone(),
+                size_bytes: u64::try_from(doc.document.size.max(doc.document.expected_size))
+                    .unwrap_or(0),
+                file_name: doc.file_name,
+            }));
+        }
+        Ok(Some(RemoteFileRef {
+            message_id: final_msg.id,
+            file_id: format!("text:{}", final_msg.id),
+            unique_id: format!("text_msg_{}", final_msg.id),
+            size_bytes: 0,
+            file_name: String::new(),
+        }))
+    }
+
     async fn list_remote_entries(
         &self,
         account_id: AccountId,
@@ -805,10 +1834,13 @@ impl StorageProvider for TelegramProvider {
             .parse()
             .map_err(|_| AllmountError::InvalidInput("invalid Telegram channel id".into()))?;
 
+        let _ = functions::open_chat(chat_id, rt.client_id).await;
+
         let mut entries = Vec::new();
         let mut from_message_id: i64 = 0;
+        let mut empty_retries = 0u8;
 
-        for _ in 0..20 {
+        for _ in 0..30 {
             let Messages::Messages(batch) =
                 functions::get_chat_history(chat_id, from_message_id, 0, 100, false, rt.client_id)
                     .await
@@ -819,33 +1851,102 @@ impl StorageProvider for TelegramProvider {
                         ))
                     })?;
 
+            if batch.messages.is_empty() && entries.is_empty() && empty_retries < 5 {
+                empty_retries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                continue;
+            }
+
             let mut last_id = None;
             for msg_opt in batch.messages {
                 let Some(msg) = msg_opt else { continue };
                 last_id = Some(msg.id);
-                if let MessageContent::MessageDocument(doc_msg) = &msg.content {
-                    let (logical_path, blake3_hash, is_folder_marker) =
-                        parse_allmount_caption(&doc_msg.caption.text);
-                    entries.push(RemoteEntry {
-                        file_ref: RemoteFileRef {
-                            message_id: msg.id,
-                            file_id: doc_msg.document.document.remote.id.clone(),
-                            unique_id: doc_msg.document.document.remote.unique_id.clone(),
-                            size_bytes: u64::try_from(
-                                doc_msg
-                                    .document
-                                    .document
-                                    .size
-                                    .max(doc_msg.document.document.expected_size),
-                            )
-                            .unwrap_or(0),
-                            file_name: doc_msg.document.file_name.clone(),
-                        },
-                        logical_path,
-                        blake3_hash,
-                        is_folder_marker,
-                        timestamp: i64::from(msg.date),
-                    });
+                match &msg.content {
+                    MessageContent::MessageDocument(doc_msg) => {
+                        let meta = parse_allmount_caption(&doc_msg.caption.text);
+                        if meta.is_chunk_part {
+                            continue;
+                        }
+                        if !meta.is_folder_marker
+                            && is_internal_metadata_name(&doc_msg.document.file_name)
+                        {
+                            continue;
+                        }
+                        let raw_size = u64::try_from(
+                            doc_msg
+                                .document
+                                .document
+                                .size
+                                .max(doc_msg.document.document.expected_size),
+                        )
+                        .unwrap_or(0);
+                        let resolved_size = if meta.is_empty_file {
+                            0
+                        } else if meta.is_chunked {
+                            meta.declared_size.unwrap_or(raw_size)
+                        } else {
+                            raw_size
+                        };
+                        let resolved_name = meta
+                            .path
+                            .as_deref()
+                            .and_then(|p| p.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| doc_msg.document.file_name.clone());
+                        if !meta.is_folder_marker && is_internal_metadata_name(&resolved_name) {
+                            continue;
+                        }
+                        entries.push(RemoteEntry {
+                            file_ref: RemoteFileRef {
+                                message_id: msg.id,
+                                file_id: doc_msg.document.document.remote.id.clone(),
+                                unique_id: doc_msg.document.document.remote.unique_id.clone(),
+                                size_bytes: resolved_size,
+                                file_name: resolved_name,
+                            },
+                            logical_path: meta.path,
+                            blake3_hash: meta.blake3_hash,
+                            is_folder_marker: meta.is_folder_marker,
+                            folder_container_id: meta.folder_container_id,
+                            is_empty_file: meta.is_empty_file,
+                            is_chunked: meta.is_chunked,
+                            timestamp: i64::from(msg.date),
+                        });
+                    }
+                    MessageContent::MessageText(text_msg) => {
+                        let meta = parse_allmount_caption(&text_msg.text.text);
+                        if meta.is_chunk_part || (!meta.is_folder_marker && meta.path.is_none()) {
+                            continue;
+                        }
+                        let resolved_name = meta
+                            .path
+                            .as_deref()
+                            .and_then(|p| p.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("entry")
+                            .to_string();
+                        if !meta.is_folder_marker && is_internal_metadata_name(&resolved_name) {
+                            continue;
+                        }
+                        entries.push(RemoteEntry {
+                            file_ref: RemoteFileRef {
+                                message_id: msg.id,
+                                file_id: format!("text:{}", msg.id),
+                                unique_id: format!("text_msg_{}", msg.id),
+                                size_bytes: meta.declared_size.unwrap_or(0),
+                                file_name: resolved_name,
+                            },
+                            logical_path: meta.path,
+                            blake3_hash: meta.blake3_hash,
+                            is_folder_marker: meta.is_folder_marker,
+                            folder_container_id: meta.folder_container_id,
+                            is_empty_file: meta.is_empty_file,
+                            is_chunked: meta.is_chunked,
+                            timestamp: i64::from(msg.date),
+                        });
+                    }
+                    _ => {}
                 }
             }
             match last_id {
@@ -854,8 +1955,40 @@ impl StorageProvider for TelegramProvider {
             }
         }
 
+        let _ = functions::close_chat(chat_id, rt.client_id).await;
         Ok(entries)
     }
+}
+
+async fn load_all_channel_ids(client_id: i32) -> Result<Vec<i64>> {
+    let mut all_ids = Vec::new();
+    for chat_list_kind in [ChatList::Main, ChatList::Archive] {
+        for _ in 0..15 {
+            match functions::load_chats(Some(chat_list_kind.clone()), 200, client_id).await {
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if let Ok(Chats::Chats(chats)) =
+            functions::get_chats(Some(chat_list_kind), 200, client_id).await
+        {
+            for cid in chats.chat_ids {
+                if !all_ids.contains(&cid) {
+                    all_ids.push(cid);
+                }
+            }
+        }
+    }
+    if all_ids.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let _ = functions::load_chats(Some(ChatList::Main), 200, client_id).await;
+        if let Ok(Chats::Chats(chats)) =
+            functions::get_chats(Some(ChatList::Main), 200, client_id).await
+        {
+            all_ids = chats.chat_ids;
+        }
+    }
+    Ok(all_ids)
 }
 
 fn extract_document_from_message(msg: &TdMessage) -> Option<tdlib_rs::types::Document> {
@@ -867,12 +2000,19 @@ fn extract_document_from_message(msg: &TdMessage) -> Option<tdlib_rs::types::Doc
 
 fn render_qr_svg(link: &str) -> String {
     match QrCode::new(link.as_bytes()) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(220, 220)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
+        Ok(code) => {
+            let raw = code
+                .render::<svg::Color>()
+                .min_dimensions(220, 220)
+                .dark_color(svg::Color("#000000"))
+                .light_color(svg::Color("#ffffff"))
+                .build();
+            if let Some(idx) = raw.find("<svg") {
+                raw[idx..].to_string()
+            } else {
+                raw
+            }
+        }
         Err(_) => String::new(),
     }
 }
@@ -891,32 +2031,78 @@ fn mask_phone(phone: &str) -> String {
     format!("{prefix}••••{suffix}")
 }
 
-fn parse_allmount_caption(caption: &str) -> (Option<String>, Option<String>, bool) {
-    if let Some(json_part) = caption.strip_prefix("allmount:v1:") {
+struct ParsedCaption {
+    path: Option<String>,
+    blake3_hash: Option<String>,
+    is_folder_marker: bool,
+    folder_container_id: Option<String>,
+    is_empty_file: bool,
+    is_chunk_part: bool,
+    is_chunked: bool,
+    declared_size: Option<u64>,
+}
+
+fn parse_allmount_caption(caption: &str) -> ParsedCaption {
+    let json_line = caption
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("allmount:v1:"))
+        .or_else(|| caption.strip_prefix("allmount:v1:"));
+    if let Some(json_part) = json_line {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_part) {
-            let path = v
-                .get("path")
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string());
-            let hash = v
-                .get("blake3")
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string());
-            let folder = v.get("folder").and_then(|b| b.as_bool()).unwrap_or(false);
-            return (path, hash, folder);
+            return ParsedCaption {
+                path: v
+                    .get("path")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string()),
+                blake3_hash: v
+                    .get("blake3")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string()),
+                is_folder_marker: v.get("folder").and_then(|b| b.as_bool()).unwrap_or(false),
+                folder_container_id: v
+                    .get("channel")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                is_empty_file: v.get("empty").and_then(|b| b.as_bool()).unwrap_or(false),
+                is_chunk_part: v.get("chunk").and_then(|b| b.as_bool()).unwrap_or(false),
+                is_chunked: v.get("chunked").and_then(|b| b.as_bool()).unwrap_or(false),
+                declared_size: v.get("size").and_then(|n| n.as_u64()),
+            };
         }
     }
-    (None, None, false)
+    let clean_path = caption
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Path:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_name = caption
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Name:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    ParsedCaption {
+        path: clean_path.or(clean_name),
+        blake3_hash: None,
+        is_folder_marker: false,
+        folder_container_id: None,
+        is_empty_file: false,
+        is_chunk_part: false,
+        is_chunked: false,
+        declared_size: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save_telegram_api_credentials;
+    use allmount_core::AppPaths;
 
     #[test]
     fn renders_monochrome_qr_svg() {
         let svg_out = render_qr_svg("tg://login?token=example123");
-        assert!(svg_out.contains("<svg"));
+        assert!(svg_out.starts_with("<svg"));
         assert!(svg_out.contains("#000000"));
         assert!(svg_out.contains("#ffffff"));
     }
@@ -925,5 +2111,75 @@ mod tests {
     fn masks_phone_safely() {
         assert_eq!(mask_phone("+919876543210"), "+91••••3210");
         assert_eq!(mask_phone("1234"), "••••");
+    }
+
+    #[test]
+    fn normalizes_local_upload_path_keys() {
+        assert_eq!(
+            normalize_local_path_key(Path::new(r"\\?\C:\Users\Demo\Video.mp4")),
+            if cfg!(windows) {
+                "c:/users/demo/video.mp4"
+            } else {
+                "C:/Users/Demo/Video.mp4"
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tdlib_session_transitions_from_connecting() {
+        let base = std::env::temp_dir().join(format!("allmount-td-test-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::new(base.clone());
+        paths.ensure_dirs().unwrap();
+        save_telegram_api_credentials(
+            &paths.secrets_dir,
+            123456,
+            SecretString::new("0123456789abcdef0123456789abcdef".to_string()),
+        )
+        .unwrap();
+
+        let (tx, mut rx) = broadcast::channel(32);
+        let provider = TelegramProvider::new(paths.clone(), tx);
+        let acc_id = AccountId::new();
+        let rec = AccountRecord {
+            id: acc_id,
+            provider: ProviderKind::Telegram,
+            display_name: "Test".into(),
+            username: None,
+            phone_masked: None,
+            telegram_user_id: None,
+            session_dir: paths.account_session_dir(acc_id),
+            status: AccountStatus::Connecting,
+            created_at: Utc::now(),
+            last_connected_at: None,
+        };
+
+        let started = provider
+            .start_account_session(
+                rec,
+                AccountAuthMethod::PhoneNumber,
+                Some("+15551234567".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(started.status, AccountStatus::Connecting));
+
+        let mut saw_transition = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+                Ok(Ok(AllmountEvent::AccountUpdated(a))) => {
+                    if !matches!(a.status, AccountStatus::Connecting) {
+                        saw_transition = true;
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        let _ = provider.disconnect_account(acc_id).await;
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(saw_transition, "TDLib stayed stuck in Connecting!");
     }
 }

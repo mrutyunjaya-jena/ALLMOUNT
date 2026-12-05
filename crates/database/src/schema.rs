@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     remote_message_id INTEGER,
     remote_file_id TEXT,
     remote_unique_id TEXT,
+    remote_container_id TEXT,
     is_synced INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     modified_at TEXT NOT NULL
@@ -111,5 +112,56 @@ pub fn apply_migrations(conn: &Connection) -> Result<()> {
         [&now],
     )
     .map_err(|e| AllmountError::Database(format!("failed to record migration: {e}")))?;
+
+    // Migration v2: ensure nodes.remote_container_id exists for existing databases.
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(nodes)")
+        .map_err(|e| AllmountError::Database(format!("failed to inspect nodes schema: {e}")))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| AllmountError::Database(e.to_string()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| AllmountError::Database(e.to_string()))?;
+    if !cols.iter().any(|c| c == "remote_container_id") {
+        conn.execute("ALTER TABLE nodes ADD COLUMN remote_container_id TEXT", [])
+            .map_err(|e| {
+                AllmountError::Database(format!("failed to add nodes.remote_container_id: {e}"))
+            })?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+        [&now],
+    )
+    .map_err(|e| AllmountError::Database(format!("failed to record migration v2: {e}")))?;
+
+    // Migration v3: raise legacy default max_concurrent_transfers (3) to 8 once for existing installs.
+    let v3_done: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if v3_done == 0 {
+        if let Ok(json_str) = conn.query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                if val.get("max_concurrent_transfers").and_then(|v| v.as_u64()) == Some(3) {
+                    val["max_concurrent_transfers"] = serde_json::json!(8);
+                    let _ = conn.execute(
+                        "UPDATE app_settings SET value_json = ?1, updated_at = ?2 WHERE key = 'app_settings'",
+                        rusqlite::params![val.to_string(), &now],
+                    );
+                }
+            }
+        }
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            [&now],
+        );
+    }
     Ok(())
 }

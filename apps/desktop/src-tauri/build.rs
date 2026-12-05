@@ -1,6 +1,18 @@
 use std::path::PathBuf;
 
 fn main() {
+    for path in [
+        "icons/icon.ico",
+        "icons/icon.png",
+        "icons/32x32.png",
+        "icons/128x128.png",
+        "icons/128x128@2x.png",
+        "tauri.conf.json",
+        "../frontend/dist",
+        "../frontend/dist/index.html",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
     #[cfg(windows)]
     winfsp::build::winfsp_link_delayload();
     copy_tdlib_dlls_to_target();

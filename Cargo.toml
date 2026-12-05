@@ -19,7 +19,7 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["ALLMOUNT Contributors"]
-repository = "https://github.com/allmount/allmount"
+repository = "https://github.com/mrutyunjaya-jena/ALLMOUNT"
 
 [workspace.dependencies]
 tokio = { version = "1.43", features = ["full"] }

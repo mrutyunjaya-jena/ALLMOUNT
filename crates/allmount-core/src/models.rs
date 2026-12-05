@@ -180,6 +180,8 @@ pub struct VfsNode {
     pub remote_message_id: Option<i64>,
     pub remote_file_id: Option<String>,
     pub remote_unique_id: Option<String>,
+    #[serde(default)]
+    pub remote_container_id: Option<String>,
     pub is_synced: bool,
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
@@ -269,7 +271,7 @@ impl Default for AppSettings {
             default_mount_drive_letter: Some('T'),
             max_cache_size_mb: 2048,
             cache_ttl_seconds: 300,
-            max_concurrent_transfers: 3,
+            max_concurrent_transfers: 8,
             enable_notifications: true,
             log_level: "info".to_string(),
         }

@@ -11,6 +11,7 @@ import type {
   OverviewStats,
   TelegramApiCredentialStatus,
   TransferRecord,
+  UploadDiagEntry,
   VfsNode,
 } from "./types";
 
@@ -74,21 +75,33 @@ export const api = {
     invoke<VfsNode[]>("upload_files", { driveId, parentId, paths }),
   downloadFile: (driveId: string, nodeId: string, destinationPath: string) =>
     invoke<void>("download_file", { driveId, nodeId, destinationPath }),
+  downloadFiles: (driveId: string, nodeIds: string[], destinationDir: string) =>
+    invoke<number>("download_files", { driveId, nodeIds, destinationDir }),
   syncDriveFromRemote: (driveId: string) =>
     invoke<number>("sync_drive_from_remote", { driveId }),
 
   listTransfers: (limit = 200) => invoke<TransferRecord[]>("list_transfers", { limit }),
+  pauseTransfer: (transferId: string) => invoke<void>("pause_transfer", { transferId }),
+  resumeTransfer: (transferId: string) => invoke<void>("resume_transfer", { transferId }),
   cancelTransfer: (transferId: string) => invoke<void>("cancel_transfer", { transferId }),
+  clearFinishedTransfers: () => invoke<number>("clear_finished_transfers"),
 
   listActivity: (limit = 200) => invoke<ActivityEntry[]>("list_activity", { limit }),
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
   clearCache: () => invoke<number>("clear_cache"),
+  recordUploadDiag: (entry: UploadDiagEntry) => invoke<void>("record_upload_diag", { entry }),
 
   pickFiles: async (): Promise<string[]> => {
     const selected = await open({ multiple: true, directory: false });
     if (!selected) return [];
     return Array.isArray(selected) ? selected : [selected];
+  },
+
+  pickDirectory: async (): Promise<string | null> => {
+    const selected = await open({ multiple: false, directory: true });
+    if (!selected) return null;
+    return Array.isArray(selected) ? selected[0] ?? null : selected;
   },
 
   pickSaveDestination: async (defaultName: string): Promise<string | null> => {

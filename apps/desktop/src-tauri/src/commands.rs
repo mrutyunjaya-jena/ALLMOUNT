@@ -2,7 +2,7 @@ use crate::state::{map_cmd_err, AppState};
 use allmount_core::{
     AccountAuthMethod, AccountId, AccountRecord, ActivityEntry, AppSettings, DriveId, DriveRecord,
     DriveStatus, NodeId, OverviewStats, TelegramApiCredentialStatus, TransferDirection,
-    TransferId, TransferRecord, TransferStatus, VfsNode,
+    TransferId, TransferRecord, TransferStatus, UploadDiagEntry, VfsNode,
 };
 use allmount_security::SecretString;
 use std::path::PathBuf;
@@ -185,6 +185,11 @@ pub async fn remove_account(
     account_id: AccountId,
     delete_local_session: bool,
 ) -> CmdResult<()> {
+    state
+        .drives
+        .unmount_account_drives(account_id)
+        .await
+        .map_err(map_cmd_err)?;
     state
         .accounts
         .remove_account(account_id, delete_local_session)
@@ -373,15 +378,47 @@ pub async fn upload_files(
     parent_id: Option<NodeId>,
     paths: Vec<String>,
 ) -> CmdResult<Vec<VfsNode>> {
-    let mut created = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut unique_paths = Vec::with_capacity(paths.len());
     for raw in paths {
-        let p = PathBuf::from(&raw);
-        let node = state
-            .vfs
-            .upload_local_file(drive_id, parent_id, &p, None)
-            .await
-            .map_err(map_cmd_err)?;
-        created.push(node);
+        let key = if cfg!(windows) {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.clone()
+        };
+        if seen.insert(key) {
+            unique_paths.push(raw);
+        }
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for raw in unique_paths {
+        let vfs = Arc::clone(&state.vfs);
+        join_set.spawn(async move {
+            let p = PathBuf::from(&raw);
+            vfs.enqueue_local_file_upload(drive_id, parent_id, &p).await
+        });
+    }
+    let mut created = Vec::new();
+    let mut first_err: Option<String> = None;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(node)) => created.push(node),
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+            }
+        }
+    }
+    if created.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
     }
     Ok(created)
 }
@@ -396,6 +433,20 @@ pub async fn download_file(
     state
         .vfs
         .download_file_to(drive_id, node_id, &PathBuf::from(destination_path))
+        .await
+        .map_err(map_cmd_err)
+}
+
+#[tauri::command]
+pub async fn download_files(
+    state: State<'_, Arc<AppState>>,
+    drive_id: DriveId,
+    node_ids: Vec<NodeId>,
+    destination_dir: String,
+) -> CmdResult<usize> {
+    state
+        .vfs
+        .enqueue_download_nodes_to_dir(drive_id, node_ids, &PathBuf::from(destination_dir))
         .await
         .map_err(map_cmd_err)
 }
@@ -424,6 +475,30 @@ pub async fn list_transfers(
 }
 
 #[tauri::command]
+pub async fn pause_transfer(
+    state: State<'_, Arc<AppState>>,
+    transfer_id: TransferId,
+) -> CmdResult<()> {
+    state
+        .transfers
+        .pause_transfer(transfer_id)
+        .await
+        .map_err(map_cmd_err)
+}
+
+#[tauri::command]
+pub async fn resume_transfer(
+    state: State<'_, Arc<AppState>>,
+    transfer_id: TransferId,
+) -> CmdResult<()> {
+    state
+        .transfers
+        .resume_transfer(transfer_id)
+        .await
+        .map_err(map_cmd_err)
+}
+
+#[tauri::command]
 pub async fn cancel_transfer(
     state: State<'_, Arc<AppState>>,
     transfer_id: TransferId,
@@ -432,6 +507,14 @@ pub async fn cancel_transfer(
         .transfers
         .cancel_transfer(transfer_id)
         .await
+        .map_err(map_cmd_err)
+}
+
+#[tauri::command]
+pub async fn clear_finished_transfers(state: State<'_, Arc<AppState>>) -> CmdResult<usize> {
+    state
+        .transfers
+        .clear_finished_transfers()
         .map_err(map_cmd_err)
 }
 
@@ -472,4 +555,13 @@ pub async fn save_settings(
 pub async fn clear_cache(state: State<'_, Arc<AppState>>) -> CmdResult<u64> {
     state.cache.clear_all().await.map_err(map_cmd_err)?;
     Ok(state.cache.bytes_used())
+}
+
+#[tauri::command]
+pub async fn record_upload_diag(
+    state: State<'_, Arc<AppState>>,
+    entry: UploadDiagEntry,
+) -> CmdResult<()> {
+    allmount_core::record_upload_diag(state.transfers.diagnostics_dir().as_deref(), &entry);
+    Ok(())
 }

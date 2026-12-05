@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest a new provider, platform adapter, or capability for ALLMOUNT
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow or limitation does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or UX you would like to see.
+    validations:
+      required: true

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Frontend Tests & Build
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/desktop/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  rust-core:
+    name: Rust Core Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup TDLib
+        shell: pwsh
+        run: .\scripts\setup-tdlib.ps1
+      - name: Run Core Workspace Tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\.tdlib\windows-x86_64\bin;$env:PATH"
+          cargo test `
+            -p allmount-core `
+            -p allmount-security `
+            -p allmount-database `
+            -p allmount-cache-engine `
+            -p allmount-transfer-engine `
+            -p allmount-telegram-provider `
+            -p allmount-virtual-filesystem

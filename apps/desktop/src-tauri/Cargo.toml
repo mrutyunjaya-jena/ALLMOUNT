@@ -34,7 +34,7 @@ chrono.workspace = true
 directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tokio.workspace = true
 tracing.workspace = true

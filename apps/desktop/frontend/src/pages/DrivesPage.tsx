@@ -135,7 +135,7 @@ export function DrivesPage({ drives, accounts, onRefresh, onOpenFiles }: DrivesP
                       </span>
                     </div>
                     <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                      Account: {accountLabel(drive.account_id)} · Provider: Telegram · Channel:{" "}
+                      Account: {accountLabel(drive.account_id)} · Provider: Telegram · 1 PB Virtual Quota · Channel:{" "}
                       <span className="font-mono">{drive.remote_container_id}</span>
                     </div>
                     <div className="text-xs" style={{ color: "var(--text-muted)" }}>
@@ -269,7 +269,7 @@ export function DrivesPage({ drives, accounts, onRefresh, onOpenFiles }: DrivesP
             <input
               value={existingChannelId}
               onChange={(e) => setExistingChannelId(e.target.value)}
-              placeholder="Leave blank to create a new private channel"
+              placeholder="Leave blank to auto-reconnect matching drive name or create new"
               className="mono-input w-full rounded-md px-3 py-2 font-mono text-xs"
             />
           </div>
@@ -345,7 +345,7 @@ export function DrivesPage({ drives, accounts, onRefresh, onOpenFiles }: DrivesP
             Remove <span className="font-semibold" style={{ color: "var(--text-primary)" }}>{removeTarget?.name}</span> from ALLMOUNT?
           </p>
           <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-            This only removes the local drive configuration and metadata index. Your private Telegram storage channel and its uploaded messages will NOT be deleted.
+            This only removes the local drive configuration and metadata index. Your private Telegram storage channel and its uploaded messages will NOT be deleted — re-adding a drive with the same name later will automatically restore all folders and files.
           </p>
           <div className="flex justify-end gap-2">
             <button

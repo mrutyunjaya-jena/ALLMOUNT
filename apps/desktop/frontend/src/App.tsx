@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { Sidebar } from "./components/Sidebar";
 import { AboutPage } from "./pages/AboutPage";
@@ -9,6 +9,12 @@ import { FileManagerPage } from "./pages/FileManagerPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TransfersPage } from "./pages/TransfersPage";
+import {
+  computeTransferPercentage,
+  mergeTransferList,
+  mergeTransferRecord,
+  normalizeCompletedTransfer,
+} from "./transferState";
 import type {
   AccountRecord,
   ActivityEntry,
@@ -41,6 +47,7 @@ function applyThemeClass(pref: ThemePreference) {
 
 export function App() {
   const [section, setSection] = useState<NavSection>("overview");
+  const [settingsTab, setSettingsTab] = useState<"general" | "api">("general");
   const [selectedDriveId, setSelectedDriveId] = useState<string | null>(null);
   const [stats, setStats] = useState<OverviewStats | null>(null);
   const [drives, setDrives] = useState<DriveRecord[]>([]);
@@ -50,8 +57,39 @@ export function App() {
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [treeVersion, setTreeVersion] = useState(0);
+  const rxSeqRef = useRef<Map<string, number>>(new Map());
+
+  const logFrontendUploadDiag = useCallback(
+    (
+      transferId: string,
+      eventType: string,
+      transferredBytes: number,
+      totalBytes: number,
+      status: TransferRecord["status"],
+      detail?: string,
+    ) => {
+      const nextSeq = (rxSeqRef.current.get(transferId) ?? 0) + 1;
+      rxSeqRef.current.set(transferId, nextSeq);
+      const entry = {
+        transfer_id: transferId,
+        seq: nextSeq,
+        event_type: eventType,
+        transferred_bytes: transferredBytes,
+        total_bytes: totalBytes,
+        percentage: computeTransferPercentage(transferredBytes, totalBytes, status),
+        status,
+        timestamp: new Date().toISOString(),
+        layer: "react_frontend",
+        detail,
+      };
+      console.info("[upload-diag]", entry);
+      void api.recordUploadDiag(entry).catch(() => {});
+    },
+    [],
+  );
 
   const refreshAll = useCallback(async () => {
+    const pollStartedAtMs = Date.now();
     const [ov, dr, ac, st, tr, act, cfg] = await Promise.all([
       api.getOverviewStats(),
       api.listDrives(),
@@ -65,11 +103,29 @@ export function App() {
     setDrives(dr);
     setAccounts(ac);
     setApiStatus(st);
-    setTransfers(tr);
+    setTransfers((prev) => mergeTransferList(prev, tr, pollStartedAtMs));
     setActivity(act);
     setSettings(cfg);
     applyThemeClass(cfg.theme);
   }, []);
+
+  const refreshTransfers = useCallback(async () => {
+    const pollStartedAtMs = Date.now();
+    const [tr, ov] = await Promise.all([api.listTransfers(), api.getOverviewStats()]);
+    for (const item of tr) {
+      if (item.direction === "upload" && item.status !== "completed" && item.status !== "failed" && item.status !== "cancelled") {
+        logFrontendUploadDiag(
+          item.id,
+          "react_poll_upload",
+          item.transferred_bytes,
+          item.total_bytes,
+          item.status,
+        );
+      }
+    }
+    setTransfers((prev) => mergeTransferList(prev, tr, pollStartedAtMs));
+    setStats(ov);
+  }, [logFrontendUploadDiag]);
 
   useEffect(() => {
     void refreshAll();
@@ -84,9 +140,22 @@ export function App() {
   }, [settings.theme]);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let lastStatsAt = 0;
+    const maybeRefreshStats = (force: boolean) => {
+      const now = Date.now();
+      if (!force && now - lastStatsAt < 1500) {
+        return;
+      }
+      lastStatsAt = now;
+      void api.getOverviewStats().then((s) => {
+        if (!cancelled) setStats(s);
+      });
+    };
     void api
       .subscribeEvents((ev) => {
+        if (cancelled) return;
         if (ev.type === "account_updated") {
           setAccounts((prev) => {
             const exists = prev.some((a) => a.id === ev.payload.id);
@@ -94,10 +163,10 @@ export function App() {
               ? prev.map((a) => (a.id === ev.payload.id ? ev.payload : a))
               : [...prev, ev.payload];
           });
-          void api.getOverviewStats().then(setStats);
+          maybeRefreshStats(true);
         } else if (ev.type === "account_removed") {
           setAccounts((prev) => prev.filter((a) => a.id !== ev.payload.account_id));
-          void api.getOverviewStats().then(setStats);
+          maybeRefreshStats(true);
         } else if (ev.type === "drive_updated") {
           setDrives((prev) => {
             const exists = prev.some((d) => d.id === ev.payload.id);
@@ -105,31 +174,65 @@ export function App() {
               ? prev.map((d) => (d.id === ev.payload.id ? ev.payload : d))
               : [...prev, ev.payload];
           });
-          void api.getOverviewStats().then(setStats);
+          maybeRefreshStats(true);
         } else if (ev.type === "drive_removed") {
           setDrives((prev) => prev.filter((d) => d.id !== ev.payload.drive_id));
-          void api.getOverviewStats().then(setStats);
+          maybeRefreshStats(true);
         } else if (ev.type === "drive_tree_changed") {
           setTreeVersion((v) => v + 1);
         } else if (ev.type === "transfer_updated") {
+          const payload = normalizeCompletedTransfer(ev.payload);
+          if (payload.direction === "upload") {
+            logFrontendUploadDiag(
+              payload.id,
+              "react_rx_transfer_updated",
+              payload.transferred_bytes,
+              payload.total_bytes,
+              payload.status,
+            );
+          }
           setTransfers((prev) => {
-            const exists = prev.some((t) => t.id === ev.payload.id);
-            return exists
-              ? prev.map((t) => (t.id === ev.payload.id ? ev.payload : t))
-              : [ev.payload, ...prev];
+            const exists = prev.some((t) => t.id === payload.id);
+            if (!exists) {
+              return [payload, ...prev];
+            }
+            let changed = false;
+            const next = prev.map((t) => {
+              if (t.id !== payload.id) return t;
+              const merged = mergeTransferRecord(t, payload);
+              if (merged !== t) changed = true;
+              return merged;
+            });
+            return changed ? next : prev;
           });
-          void api.getOverviewStats().then(setStats);
+          maybeRefreshStats(ev.payload.status !== "in_progress");
+        } else if (ev.type === "transfer_removed") {
+          logFrontendUploadDiag(
+            ev.payload.transfer_id,
+            "react_rx_transfer_removed",
+            0,
+            0,
+            "cancelled",
+          );
+          setTransfers((prev) => prev.filter((t) => t.id !== ev.payload.transfer_id));
+          maybeRefreshStats(true);
         } else if (ev.type === "activity_logged") {
           setActivity((prev) => [ev.payload, ...prev].slice(0, 200));
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+          void refreshTransfers();
+        }
       });
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [logFrontendUploadDiag, refreshTransfers]);
 
   const activeTransfers = (stats?.active_uploads ?? 0) + (stats?.active_downloads ?? 0);
 
@@ -166,8 +269,11 @@ export function App() {
           {section === "accounts" && (
             <AccountsPage
               accounts={accounts}
-              apiStatus={apiStatus}
               onRefresh={refreshAll}
+              onOpenSettings={() => {
+                setSettingsTab("api");
+                setSection("settings");
+              }}
             />
           )}
           {section === "files" && (
@@ -176,19 +282,25 @@ export function App() {
               selectedDriveId={selectedDriveId}
               onSelectDrive={setSelectedDriveId}
               treeVersion={treeVersion}
+              transfers={transfers}
+              onRefreshTransfers={refreshTransfers}
+              onOpenTransfers={() => setSection("transfers")}
             />
           )}
           {section === "transfers" && (
             <TransfersPage
               transfers={transfers}
               drives={drives}
-              onRefresh={refreshAll}
+              onRefresh={refreshTransfers}
             />
           )}
           {section === "activity" && <ActivityPage activity={activity} />}
           {section === "settings" && (
             <SettingsPage
               settings={settings}
+              apiStatus={apiStatus}
+              initialTab={settingsTab}
+              onTabChange={setSettingsTab}
               cacheBytesUsed={stats?.cache_bytes_used ?? 0}
               onSave={async (next) => {
                 const saved = await api.saveSettings(next);

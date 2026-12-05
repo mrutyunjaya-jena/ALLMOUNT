@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in ALLMOUNT
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue in ALLMOUNT. Never include Telegram API secrets, session folders, or private files.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Mount drive ...
+        2. Upload or copy file ...
+        3. Observe Transfers tab / Explorer ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "Windows 11 x64, WinFsp version, ALLMOUNT version/commit"
+    validations:
+      required: true

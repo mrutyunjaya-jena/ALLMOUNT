@@ -46,6 +46,24 @@ pub fn load_telegram_api_credentials(secrets_dir: &Path) -> Result<(TelegramApiC
         return Ok((creds, "dpapi"));
     }
 
+    if let (Some(id_str), Some(hash_str)) = (
+        option_env!("ALLMOUNT_TELEGRAM_API_ID"),
+        option_env!("ALLMOUNT_TELEGRAM_API_HASH"),
+    ) {
+        if let Ok(api_id) = id_str.trim().parse::<i32>() {
+            let hash = hash_str.trim().to_string();
+            if api_id > 0 && !hash.is_empty() {
+                return Ok((
+                    TelegramApiCredentials {
+                        api_id,
+                        api_hash: SecretString::new(hash),
+                    },
+                    "build_env",
+                ));
+            }
+        }
+    }
+
     Err(AllmountError::MissingTelegramApiCredentials)
 }
 

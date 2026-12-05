@@ -67,6 +67,7 @@ export interface VfsNode {
   remote_message_id: number | null;
   remote_file_id: string | null;
   remote_unique_id: string | null;
+  remote_container_id?: string | null;
   is_synced: boolean;
   created_at: string;
   modified_at: string;
@@ -140,7 +141,21 @@ export type AllmountEvent =
   | { type: "drive_removed"; payload: { drive_id: string } }
   | { type: "drive_tree_changed"; payload: { drive_id: string; parent_id: string | null } }
   | { type: "transfer_updated"; payload: TransferRecord }
+  | { type: "transfer_removed"; payload: { transfer_id: string } }
   | { type: "activity_logged"; payload: ActivityEntry };
+
+export interface UploadDiagEntry {
+  transfer_id: string;
+  seq: number;
+  event_type: string;
+  transferred_bytes: number;
+  total_bytes: number;
+  percentage: number | null;
+  status: string;
+  timestamp: string;
+  layer?: string;
+  detail?: string;
+}
 
 export type NavSection =
   | "overview"

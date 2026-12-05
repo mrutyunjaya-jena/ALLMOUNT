@@ -63,8 +63,10 @@ dependencies = [
  "async-trait",
  "chrono",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -106,6 +108,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "winfsp",
 ]
 
 [[package]]
@@ -178,6 +181,7 @@ version = "0.1.0"
 dependencies = [
  "allmount-core",
  "allmount-database",
+ "async-trait",
  "blake3",
  "chrono",
  "serde",
@@ -198,6 +202,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]

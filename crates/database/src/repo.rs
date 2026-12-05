@@ -108,21 +108,35 @@ impl Database {
 
     pub fn delete_account(&self, id: AccountId) -> Result<()> {
         let conn = self.lock()?;
-        let drive_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM drives WHERE account_id = ?1",
-                [id.to_string()],
-                |r| r.get(0),
-            )
+        conn.execute("DELETE FROM drives WHERE account_id = ?1", [id.to_string()])
             .map_err(|e| AllmountError::Database(e.to_string()))?;
-        if drive_count > 0 {
-            return Err(AllmountError::InvalidInput(
-                "cannot remove account while drives are still assigned to it".into(),
-            ));
-        }
         conn.execute("DELETE FROM accounts WHERE id = ?1", [id.to_string()])
             .map_err(|e| AllmountError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn delete_unauthenticated_accounts(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        // Remove unauthenticated phantom rows that have no drives referencing them.
+        let count = conn
+            .execute(
+                "DELETE FROM accounts WHERE telegram_user_id IS NULL AND id NOT IN (SELECT account_id FROM drives)",
+                [],
+            )
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        Ok(count)
+    }
+
+    pub fn list_drives_for_account(&self, account_id: AccountId) -> Result<Vec<DriveRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, provider, account_id, remote_container_id, windows_drive_letter, linux_mount_point, macos_mount_name, android_display_name, status, status_message, created_at, last_activity_at FROM drives WHERE account_id = ?1 ORDER BY created_at ASC")
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([account_id.to_string()], row_to_drive)
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| AllmountError::Database(e.to_string()))
     }
 
     // ---- Drives ----
@@ -210,8 +224,8 @@ impl Database {
             r#"
             INSERT INTO nodes (
                 id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type,
-                remote_message_id, remote_file_id, remote_unique_id, is_synced, created_at, modified_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                remote_message_id, remote_file_id, remote_unique_id, remote_container_id, is_synced, created_at, modified_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 parent_id = excluded.parent_id,
                 name = excluded.name,
@@ -221,6 +235,7 @@ impl Database {
                 remote_message_id = excluded.remote_message_id,
                 remote_file_id = excluded.remote_file_id,
                 remote_unique_id = excluded.remote_unique_id,
+                remote_container_id = excluded.remote_container_id,
                 is_synced = excluded.is_synced,
                 modified_at = excluded.modified_at
             "#,
@@ -236,6 +251,7 @@ impl Database {
                 node.remote_message_id,
                 node.remote_file_id,
                 node.remote_unique_id,
+                node.remote_container_id,
                 if node.is_synced { 1i32 } else { 0i32 },
                 node.created_at.to_rfc3339(),
                 node.modified_at.to_rfc3339(),
@@ -248,7 +264,7 @@ impl Database {
     pub fn get_node(&self, id: NodeId) -> Result<Option<VfsNode>> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, is_synced, created_at, modified_at FROM nodes WHERE id = ?1",
+            "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, remote_container_id, is_synced, created_at, modified_at FROM nodes WHERE id = ?1",
             [id.to_string()],
             row_to_node,
         )
@@ -265,12 +281,12 @@ impl Database {
         let conn = self.lock()?;
         match parent_id {
             Some(pid) => conn.query_row(
-                "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id = ?2 AND LOWER(name) = LOWER(?3)",
+                "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, remote_container_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id = ?2 AND LOWER(name) = LOWER(?3)",
                 params![drive_id.to_string(), pid.to_string(), name],
                 row_to_node,
             ),
             None => conn.query_row(
-                "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id IS NULL AND LOWER(name) = LOWER(?2)",
+                "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, remote_container_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id IS NULL AND LOWER(name) = LOWER(?2)",
                 params![drive_id.to_string(), name],
                 row_to_node,
             ),
@@ -282,9 +298,9 @@ impl Database {
     pub fn list_children(&self, drive_id: DriveId, parent_id: Option<NodeId>) -> Result<Vec<VfsNode>> {
         let conn = self.lock()?;
         let sql = if parent_id.is_some() {
-            "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id = ?2 ORDER BY kind DESC, name COLLATE NOCASE ASC"
+            "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, remote_container_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id = ?2 ORDER BY kind DESC, name COLLATE NOCASE ASC"
         } else {
-            "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id IS NULL ORDER BY kind DESC, name COLLATE NOCASE ASC"
+            "SELECT id, drive_id, parent_id, name, kind, size_bytes, blake3_hash, mime_type, remote_message_id, remote_file_id, remote_unique_id, remote_container_id, is_synced, created_at, modified_at FROM nodes WHERE drive_id = ?1 AND parent_id IS NULL ORDER BY kind DESC, name COLLATE NOCASE ASC"
         };
         let mut stmt = conn
             .prepare(sql)
@@ -299,6 +315,18 @@ impl Database {
             .map_err(|e| AllmountError::Database(e.to_string()))
     }
 
+    pub fn sum_drive_bytes(&self, drive_id: DriveId) -> Result<u64> {
+        let conn = self.lock()?;
+        let total: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM nodes WHERE drive_id = ?1 AND kind = 'file'",
+                [drive_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        Ok(u64::try_from(total).unwrap_or(0))
+    }
+
     pub fn delete_node(&self, id: NodeId) -> Result<()> {
         let conn = self.lock()?;
         conn.execute("DELETE FROM nodes WHERE id = ?1", [id.to_string()])
@@ -306,22 +334,73 @@ impl Database {
         Ok(())
     }
 
-    pub fn collect_subtree_remote_message_ids(&self, id: NodeId) -> Result<Vec<i64>> {
+    pub fn collect_subtree_remote_refs(&self, id: NodeId) -> Result<Vec<(Option<String>, i64)>> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
                 r#"
-                WITH RECURSIVE sub(id, remote_message_id) AS (
-                    SELECT id, remote_message_id FROM nodes WHERE id = ?1
+                WITH RECURSIVE sub(id, kind, remote_container_id, remote_message_id) AS (
+                    SELECT id, kind, remote_container_id, remote_message_id FROM nodes WHERE id = ?1
                     UNION ALL
-                    SELECT n.id, n.remote_message_id FROM nodes n JOIN sub s ON n.parent_id = s.id
+                    SELECT n.id, n.kind, n.remote_container_id, n.remote_message_id FROM nodes n JOIN sub s ON n.parent_id = s.id
                 )
-                SELECT remote_message_id FROM sub WHERE remote_message_id IS NOT NULL
+                SELECT CASE WHEN kind = 'folder' THEN NULL ELSE remote_container_id END, remote_message_id
+                FROM sub
+                WHERE remote_message_id IS NOT NULL
                 "#,
             )
             .map_err(|e| AllmountError::Database(e.to_string()))?;
         let rows = stmt
-            .query_map([id.to_string()], |r| r.get::<_, i64>(0))
+            .query_map([id.to_string()], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| AllmountError::Database(e.to_string()))
+    }
+
+    pub fn collect_subtree_folder_containers(&self, id: NodeId) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                WITH RECURSIVE sub(id, kind, remote_container_id) AS (
+                    SELECT id, kind, remote_container_id FROM nodes WHERE id = ?1
+                    UNION ALL
+                    SELECT n.id, n.kind, n.remote_container_id FROM nodes n JOIN sub s ON n.parent_id = s.id
+                )
+                SELECT DISTINCT remote_container_id
+                FROM sub
+                WHERE kind = 'folder' AND remote_container_id IS NOT NULL AND remote_container_id != ''
+                "#,
+            )
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([id.to_string()], |r| r.get::<_, String>(0))
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| AllmountError::Database(e.to_string()))
+    }
+
+    pub fn collect_subtree_node_ids(&self, id: NodeId) -> Result<Vec<NodeId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                WITH RECURSIVE sub(id) AS (
+                    SELECT id FROM nodes WHERE id = ?1
+                    UNION ALL
+                    SELECT n.id FROM nodes n JOIN sub s ON n.parent_id = s.id
+                )
+                SELECT id FROM sub
+                "#,
+            )
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([id.to_string()], |r| {
+                let s: String = r.get(0)?;
+                parse_uuid(&s, NodeId)
+            })
             .map_err(|e| AllmountError::Database(e.to_string()))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| AllmountError::Database(e.to_string()))
@@ -366,6 +445,49 @@ impl Database {
         )
         .map_err(|e| AllmountError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn get_transfer(&self, id: TransferId) -> Result<Option<TransferRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, drive_id, node_id, file_name, direction, total_bytes, transferred_bytes, speed_bytes_per_sec, status, error_message, local_path, blake3_hash, created_at, updated_at FROM transfers WHERE id = ?1")
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        let mut rows = stmt
+            .query_map([id.to_string()], row_to_transfer)
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        match rows.next() {
+            Some(r) => Ok(Some(r.map_err(|e| AllmountError::Database(e.to_string()))?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_transfer(&self, id: TransferId) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM transfers WHERE id = ?1", [id.to_string()])
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn clear_inactive_transfers(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "DELETE FROM transfers WHERE status IN ('completed', 'failed', 'cancelled')",
+                [],
+            )
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        Ok(affected)
+    }
+
+    pub fn mark_interrupted_transfers_cancelled(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "UPDATE transfers SET status = 'cancelled', speed_bytes_per_sec = 0, error_message = COALESCE(error_message, 'Interrupted when app closed'), updated_at = ?1 WHERE status IN ('queued', 'in_progress', 'verifying')",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| AllmountError::Database(e.to_string()))?;
+        Ok(affected)
     }
 
     pub fn list_transfers(&self, limit: usize) -> Result<Vec<TransferRecord>> {
@@ -513,9 +635,9 @@ fn row_to_node(row: &Row<'_>) -> rusqlite::Result<VfsNode> {
     let parent_str: Option<String> = row.get(2)?;
     let kind_str: String = row.get(4)?;
     let size_i64: i64 = row.get(5)?;
-    let synced_i32: i32 = row.get(11)?;
-    let created_str: String = row.get(12)?;
-    let modified_str: String = row.get(13)?;
+    let synced_i32: i32 = row.get(12)?;
+    let created_str: String = row.get(13)?;
+    let modified_str: String = row.get(14)?;
 
     Ok(VfsNode {
         id: parse_uuid(&id_str, NodeId)?,
@@ -533,6 +655,7 @@ fn row_to_node(row: &Row<'_>) -> rusqlite::Result<VfsNode> {
         remote_message_id: row.get(8)?,
         remote_file_id: row.get(9)?,
         remote_unique_id: row.get(10)?,
+        remote_container_id: row.get(11)?,
         is_synced: synced_i32 != 0,
         created_at: parse_dt(created_str)?,
         modified_at: parse_dt(modified_str)?,
@@ -708,6 +831,7 @@ mod tests {
             remote_message_id: None,
             remote_file_id: None,
             remote_unique_id: None,
+            remote_container_id: None,
             is_synced: true,
             created_at: Utc::now(),
             modified_at: Utc::now(),
