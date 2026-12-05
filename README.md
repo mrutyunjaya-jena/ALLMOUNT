@@ -44,6 +44,9 @@ cargo test --workspace
 
 # 3. Launch ALLMOUNT Desktop in development mode
 .\scripts\dev.ps1
+
+# 4. Build standalone Windows release binary (target\release\allmount-desktop.exe)
+.\scripts\build-release.ps1
 ```
 
 ---
