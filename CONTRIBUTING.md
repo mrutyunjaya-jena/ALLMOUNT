@@ -11,9 +11,7 @@ Thank you for your interest in contributing to ALLMOUNT.
    ```
 3. Run the desktop app in development mode:
    ```powershell
-   cd apps/desktop/frontend
-   npm install
-   npx tauri dev
+   .\scripts\dev.ps1
    ```
 
 ## Engineering Standards

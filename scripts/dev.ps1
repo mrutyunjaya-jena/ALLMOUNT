@@ -15,17 +15,20 @@ if (Test-Path "C:\Program Files\LLVM\bin\libclang.dll") {
     $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 }
 
-$frontendDir = Join-Path $root "apps\desktop\frontend"
+$desktopDir = Join-Path $root "apps\desktop"
+$frontendDir = Join-Path $desktopDir "frontend"
 if (-not (Test-Path (Join-Path $frontendDir "node_modules"))) {
     Push-Location $frontendDir
     npm install
     Pop-Location
 }
 
-Push-Location $frontendDir
+$tauriCmd = Join-Path $frontendDir "node_modules\.bin\tauri.cmd"
+
+Push-Location $desktopDir
 if ($vcvars) {
-    cmd /c "call `"$vcvars`" && npx tauri dev"
+    cmd /c "call `"$vcvars`" && `"$tauriCmd`" dev"
 } else {
-    npx tauri dev
+    & $tauriCmd dev
 }
 Pop-Location
