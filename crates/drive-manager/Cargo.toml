@@ -1,0 +1,17 @@
+[package]
+name = "allmount-drive-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+allmount-database.workspace = true
+allmount-platform-windows.workspace = true
+allmount-virtual-filesystem.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

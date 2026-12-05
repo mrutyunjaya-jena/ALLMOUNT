@@ -1,0 +1,2 @@
+[env]
+LOCAL_TDLIB_PATH = { value = ".tdlib/windows-x86_64", relative = true }

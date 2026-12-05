@@ -1,0 +1,15 @@
+[package]
+name = "allmount-transfer-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+allmount-database.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true

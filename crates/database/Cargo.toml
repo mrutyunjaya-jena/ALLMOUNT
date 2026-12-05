@@ -1,0 +1,14 @@
+[package]
+name = "allmount-database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "allmount-cache-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+tokio.workspace = true
+uuid.workspace = true

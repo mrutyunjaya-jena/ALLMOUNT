@@ -1,0 +1,16 @@
+[package]
+name = "allmount-account-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+allmount-database.workspace = true
+allmount-security.workspace = true
+allmount-telegram-provider.workspace = true
+chrono.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,24 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+ALLMOUNT — Universal Virtual Drive Manager
+Copyright (C) 2026 ALLMOUNT Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details:
+https://www.gnu.org/licenses/gpl-3.0.html
+
+Third-Party Notices:
+- WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+  Repository: https://github.com/winfsp/winfsp
+  Rust bindings (winfsp-rs): GPL-3.0 (https://github.com/SnowflakePowered/winfsp-rs)
+- TDLib (Telegram Database Library): Boost Software License 1.0
+  Repository: https://github.com/tdlib/tdlib
+- tdlib-rs: MIT OR Apache-2.0
+  Repository: https://github.com/FedericoBruzzone/tdlib-rs

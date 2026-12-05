@@ -1,0 +1,32 @@
+[package]
+name = "allmount-platform-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+allmount-security.workspace = true
+allmount-virtual-filesystem.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winfsp.workspace = true
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp.workspace = true
+
+[dev-dependencies]
+allmount-cache-engine.workspace = true
+allmount-database.workspace = true
+allmount-transfer-engine.workspace = true
+async-trait.workspace = true

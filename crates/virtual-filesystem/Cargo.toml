@@ -1,0 +1,17 @@
+[package]
+name = "allmount-virtual-filesystem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+allmount-cache-engine.workspace = true
+allmount-database.workspace = true
+allmount-security.workspace = true
+allmount-transfer-engine.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+tokio.workspace = true
+uuid.workspace = true

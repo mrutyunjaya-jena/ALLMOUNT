@@ -1,0 +1,19 @@
+[package]
+name = "allmount-telegram-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+allmount-core.workspace = true
+allmount-security.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tdlib-rs.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

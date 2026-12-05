@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/desktop/src-tauri",
+    "crates/allmount-core",
+    "crates/security",
+    "crates/database",
+    "crates/account-manager",
+    "crates/telegram-provider",
+    "crates/cache-engine",
+    "crates/transfer-engine",
+    "crates/virtual-filesystem",
+    "crates/drive-manager",
+    "crates/platform/windows",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["ALLMOUNT Contributors"]
+repository = "https://github.com/allmount/allmount"
+
+[workspace.dependencies]
+tokio = { version = "1.43", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+rusqlite = { version = "0.32", features = ["bundled", "chrono", "uuid"] }
+blake3 = "1.5"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+zeroize = { version = "1.8", features = ["derive"] }
+qrcode = "0.14"
+directories = "5.0"
+tempfile = "3.14"
+tdlib-rs = { version = "1.4.0", features = ["local-tdlib"] }
+winfsp = "0.13"
+
+# Internal workspace crates
+allmount-core = { path = "crates/allmount-core" }
+allmount-security = { path = "crates/security" }
+allmount-database = { path = "crates/database" }
+allmount-account-manager = { path = "crates/account-manager" }
+allmount-telegram-provider = { path = "crates/telegram-provider" }
+allmount-cache-engine = { path = "crates/cache-engine" }
+allmount-transfer-engine = { path = "crates/transfer-engine" }
+allmount-virtual-filesystem = { path = "crates/virtual-filesystem" }
+allmount-drive-manager = { path = "crates/drive-manager" }
+allmount-platform-windows = { path = "crates/platform/windows" }

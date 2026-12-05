@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg-main: #ffffff;
+    --bg-sidebar: #f6f6f7;
+    --bg-card: #ffffff;
+    --bg-muted: #f4f4f5;
+    --bg-hover: #ececee;
+    --text-primary: #09090b;
+    --text-secondary: #52525b;
+    --text-muted: #71717a;
+    --border-subtle: #e4e4e7;
+    --btn-primary-bg: #09090b;
+    --btn-primary-fg: #ffffff;
+    --btn-primary-hover: #27272a;
+    --btn-secondary-bg: #ffffff;
+    --btn-secondary-fg: #09090b;
+    --btn-secondary-hover: #f4f4f5;
+  }
+
+  .dark {
+    --bg-main: #09090b;
+    --bg-sidebar: #000000;
+    --bg-card: #111114;
+    --bg-muted: #18181b;
+    --bg-hover: #202024;
+    --text-primary: #fafafa;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+    --border-subtle: #27272a;
+    --btn-primary-bg: #fafafa;
+    --btn-primary-fg: #09090b;
+    --btn-primary-hover: #e4e4e7;
+    --btn-secondary-bg: #18181b;
+    --btn-secondary-fg: #fafafa;
+    --btn-secondary-hover: #27272a;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-main);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+}
+
+.mono-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.mono-btn-primary {
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.mono-btn-primary:hover:not(:disabled) {
+  background-color: var(--btn-primary-hover);
+}
+
+.mono-btn-secondary {
+  background-color: var(--btn-secondary-bg);
+  color: var(--btn-secondary-fg);
+  border: 1px solid var(--border-subtle);
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.mono-btn-secondary:hover:not(:disabled) {
+  background-color: var(--btn-secondary-hover);
+}
+
+.mono-input {
+  background-color: var(--bg-main);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+}
+
+.mono-input:focus {
+  outline: none;
+  border-color: var(--text-primary);
+}
