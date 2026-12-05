@@ -28,6 +28,11 @@ impl AppState {
         let paths = AppPaths::new(base_dir);
         paths.ensure_dirs()?;
 
+        #[cfg(windows)]
+        if let Err(err) = allmount_platform_windows::ensure_winfsp_initialized() {
+            warn!(%err, "WinFsp runtime not yet available; drive mounting will be unavailable until WinFsp is installed");
+        }
+
         let db = Database::open(&paths.db_path)?;
         let settings = db.load_settings()?;
 

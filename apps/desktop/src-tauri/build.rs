@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 fn main() {
+    #[cfg(windows)]
+    winfsp::build::winfsp_link_delayload();
     copy_tdlib_dlls_to_target();
     tauri_build::build();
 }
