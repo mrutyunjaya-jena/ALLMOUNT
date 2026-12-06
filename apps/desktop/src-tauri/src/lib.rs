@@ -1,3 +1,4 @@
+mod autostart;
 mod commands;
 mod state;
 
@@ -23,9 +24,30 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // Hide the main window immediately on Windows autostart before initializing services.
+            if autostart::launched_from_autostart() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
             let handle = app.handle().clone();
             let app_state = tauri::async_runtime::block_on(AppState::initialize(handle))
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+            // Keep the per-user Windows startup entry in sync with the saved setting so it
+            // always points at the current executable after an install or update.
+            match app_state.db.load_settings() {
+                Ok(settings) => {
+                    if let Err(error) = autostart::set_enabled(settings.launch_on_startup) {
+                        tracing::warn!(%error, "failed to update Windows startup entry");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to load settings for Windows startup entry");
+                }
+            }
+
             app.manage(app_state);
 
             let show_item = tauri::menu::MenuItem::with_id(

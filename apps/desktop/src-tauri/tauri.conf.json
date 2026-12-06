@@ -27,12 +27,39 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "publisher": "ALLMOUNT",
+    "homepage": "https://github.com/mrutyunjaya-jena/ALLMOUNT",
+    "license": "GPL-3.0-or-later",
+    "licenseFile": "../../../LICENSE",
+    "category": "Utility",
+    "shortDescription": "Universal virtual cloud drive manager",
+    "longDescription": "ALLMOUNT mounts Telegram-backed cloud storage as native Windows drive letters with live transfer progress, pause/resume controls, and BLAKE3 integrity verification.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../../../.tdlib/windows-x86_64/bin/tdjson.dll": "tdjson.dll",
+      "../../../.tdlib/windows-x86_64/bin/libcrypto-3-x64.dll": "libcrypto-3-x64.dll",
+      "../../../.tdlib/windows-x86_64/bin/libssl-3-x64.dll": "libssl-3-x64.dll",
+      "../../../.tdlib/windows-x86_64/bin/zlib1.dll": "zlib1.dll",
+      "../../../.tdlib/windows-x86_64/bin/legacy.dll": "legacy.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "compression": "lzma",
+        "languages": ["English"],
+        "installerHooks": "windows/installer-hooks.nsh"
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    }
   }
 }

@@ -540,6 +540,8 @@ pub async fn save_settings(
     settings: AppSettings,
 ) -> CmdResult<AppSettings> {
     state.db.save_settings(&settings).map_err(map_cmd_err)?;
+    crate::autostart::set_enabled(settings.launch_on_startup)
+        .map_err(|error| format!("failed to update Windows startup setting: {error}"))?;
     state
         .cache
         .update_limits(settings.max_cache_size_mb, settings.cache_ttl_seconds)

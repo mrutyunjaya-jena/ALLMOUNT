@@ -48,6 +48,7 @@ export function SettingsPage({
   const [tab, setTab] = useState<"general" | "api">(initialTab);
   const [form, setForm] = useState<AppSettings>(settings);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
 
   const [editingTelegramApi, setEditingTelegramApi] = useState(false);
   const [apiIdInput, setApiIdInput] = useState("");
@@ -71,9 +72,29 @@ export function SettingsPage({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSave(form);
-    setSavedMsg("Settings saved");
-    setTimeout(() => setSavedMsg(null), 2000);
+    setSaveErr(null);
+    try {
+      await onSave(form);
+      setSavedMsg("Settings saved");
+      setTimeout(() => setSavedMsg(null), 2000);
+    } catch (err) {
+      setSaveErr(String(err));
+    }
+  };
+
+  const handleToggleAutostart = async (checked: boolean) => {
+    const previous = form;
+    const next = { ...form, launch_on_startup: checked };
+    setForm(next);
+    setSaveErr(null);
+    try {
+      await onSave(next);
+      setSavedMsg(checked ? "Windows startup enabled" : "Windows startup disabled");
+      setTimeout(() => setSavedMsg(null), 2000);
+    } catch (err) {
+      setForm(previous);
+      setSaveErr(String(err));
+    }
   };
 
   const handleSaveTelegramApi = async (e: React.FormEvent) => {
@@ -203,9 +224,9 @@ export function SettingsPage({
                 <input
                   type="checkbox"
                   checked={form.launch_on_startup}
-                  onChange={(e) => setForm({ ...form, launch_on_startup: e.target.checked })}
+                  onChange={(e) => void handleToggleAutostart(e.target.checked)}
                 />
-                Launch ALLMOUNT on Windows startup
+                Launch ALLMOUNT on Windows startup (starts in the tray)
               </label>
               <label className="flex items-center gap-2">
                 <input
@@ -282,6 +303,11 @@ export function SettingsPage({
           </div>
 
           <div className="flex items-center justify-end gap-3">
+            {saveErr && (
+              <span className="text-xs" style={{ color: "var(--text-primary)" }}>
+                {saveErr}
+              </span>
+            )}
             {savedMsg && (
               <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
                 {savedMsg}

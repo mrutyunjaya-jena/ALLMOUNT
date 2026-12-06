@@ -19,6 +19,9 @@ tauri-build = { version = "2", features = [] }
 [target.'cfg(windows)'.build-dependencies]
 winfsp.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dependencies]
 allmount-account-manager.workspace = true
 allmount-cache-engine.workspace = true
