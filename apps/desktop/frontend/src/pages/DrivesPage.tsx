@@ -223,7 +223,7 @@ export function DrivesPage({ drives, accounts, onRefresh, onOpenFiles }: DrivesP
               required
               value={driveName}
               onChange={(e) => setDriveName(e.target.value)}
-              placeholder="MANTU CLOUD"
+              placeholder="name"
               className="mono-input w-full rounded-md px-3 py-2 text-sm"
             />
           </div>

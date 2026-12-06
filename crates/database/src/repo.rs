@@ -789,8 +789,8 @@ mod tests {
         let acc = AccountRecord {
             id: AccountId::new(),
             provider: ProviderKind::Telegram,
-            display_name: "Mantu".into(),
-            username: Some("mantu".into()),
+            display_name: "Demo".into(),
+            username: Some("demo".into()),
             phone_masked: Some("+91••••1234".into()),
             telegram_user_id: Some(123456),
             session_dir: PathBuf::from("C:/tmp/session"),
@@ -803,7 +803,7 @@ mod tests {
 
         let drive = DriveRecord {
             id: DriveId::new(),
-            name: "MANTU CLOUD".into(),
+            name: "name".into(),
             provider: ProviderKind::Telegram,
             account_id: acc.id,
             remote_container_id: "-1001234567890".into(),
@@ -817,7 +817,7 @@ mod tests {
             last_activity_at: None,
         };
         db.upsert_drive(&drive).unwrap();
-        assert_eq!(db.list_drives().unwrap()[0].name, "MANTU CLOUD");
+        assert_eq!(db.list_drives().unwrap()[0].name, "name");
 
         let folder = VfsNode {
             id: NodeId::new(),
