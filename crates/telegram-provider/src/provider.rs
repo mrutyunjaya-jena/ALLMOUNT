@@ -678,11 +678,16 @@ impl TelegramProvider {
                 })?;
 
         let (done_tx, done_rx) = oneshot::channel();
-        if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+        // Drop the `send_results` write guard before the `else` block. In Rust 2021 a
+        // temporary created in an `if let` scrutinee lives until the end of the whole
+        // statement, so re-locking `send_results` inside `else` would self-deadlock.
+        let early_result = rt.send_results.write().await.remove(&temp_msg.id);
+        if let Some(early) = early_result {
             let _ = done_tx.send(early);
         } else {
             rt.send_waiters.write().await.insert(temp_msg.id, done_tx);
-            if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+            let late_result = rt.send_results.write().await.remove(&temp_msg.id);
+            if let Some(early) = late_result {
                 if let Some(tx) = rt.send_waiters.write().await.remove(&temp_msg.id) {
                     let _ = tx.send(early);
                 }
@@ -964,11 +969,17 @@ impl TelegramProvider {
             temp_msg
         } else {
             let (done_tx, done_rx) = oneshot::channel();
-            if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+            // Drop the `send_results` write guard before the `else` block. In Rust 2021 a
+            // temporary created in an `if let` scrutinee lives until the end of the whole
+            // statement, so re-locking `send_results` inside `else` would self-deadlock and
+            // the upload progress loop below would never start.
+            let early_result = rt.send_results.write().await.remove(&temp_msg.id);
+            if let Some(early) = early_result {
                 let _ = done_tx.send(early);
             } else {
                 rt.send_waiters.write().await.insert(temp_msg.id, done_tx);
-                if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+                let late_result = rt.send_results.write().await.remove(&temp_msg.id);
+                if let Some(early) = late_result {
                     if let Some(tx) = rt.send_waiters.write().await.remove(&temp_msg.id) {
                         let _ = tx.send(early);
                     }
@@ -1783,11 +1794,16 @@ impl StorageProvider for TelegramProvider {
             temp_msg
         } else {
             let (done_tx, done_rx) = oneshot::channel();
-            if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+            // Drop the `send_results` write guard before the `else` block. In Rust 2021 a
+            // temporary created in an `if let` scrutinee lives until the end of the whole
+            // statement, so re-locking `send_results` inside `else` would self-deadlock.
+            let early_result = rt.send_results.write().await.remove(&temp_msg.id);
+            if let Some(early) = early_result {
                 let _ = done_tx.send(early);
             } else {
                 rt.send_waiters.write().await.insert(temp_msg.id, done_tx);
-                if let Some(early) = rt.send_results.write().await.remove(&temp_msg.id) {
+                let late_result = rt.send_results.write().await.remove(&temp_msg.id);
+                if let Some(early) = late_result {
                     if let Some(tx) = rt.send_waiters.write().await.remove(&temp_msg.id) {
                         let _ = tx.send(early);
                     }
