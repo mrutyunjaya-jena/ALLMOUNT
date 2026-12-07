@@ -173,8 +173,30 @@ pub async fn disconnect_account(
     account_id: AccountId,
 ) -> CmdResult<()> {
     state
+        .drives
+        .unmount_only_account_drives(account_id)
+        .await
+        .map_err(map_cmd_err)?;
+    state
         .accounts
         .disconnect_account(account_id)
+        .await
+        .map_err(map_cmd_err)
+}
+
+#[tauri::command]
+pub async fn logout_account(
+    state: State<'_, Arc<AppState>>,
+    account_id: AccountId,
+) -> CmdResult<()> {
+    state
+        .drives
+        .unmount_account_drives(account_id)
+        .await
+        .map_err(map_cmd_err)?;
+    state
+        .accounts
+        .logout_account(account_id)
         .await
         .map_err(map_cmd_err)
 }
@@ -549,6 +571,10 @@ pub async fn save_settings(
     state
         .transfers
         .set_max_concurrent(settings.max_concurrent_transfers)
+        .await;
+    state
+        .telegram
+        .set_auto_download_enabled(settings.auto_download)
         .await;
     Ok(settings)
 }

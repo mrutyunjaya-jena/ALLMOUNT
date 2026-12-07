@@ -22,6 +22,7 @@ pub struct AppState {
     pub db: Database,
     pub cache: CacheEngine,
     pub transfers: TransferEngine,
+    pub telegram: Arc<TelegramProvider>,
     pub accounts: Arc<AccountManager>,
     pub vfs: Arc<VirtualFileSystem>,
     pub drives: Arc<DriveManager>,
@@ -65,6 +66,9 @@ impl AppState {
         );
         transfers.set_diagnostics_dir(paths.logs_dir.clone());
         let telegram = Arc::new(TelegramProvider::new(paths.clone(), event_tx.clone()));
+        telegram
+            .set_auto_download_enabled(settings.auto_download)
+            .await;
         let accounts = Arc::new(AccountManager::new(
             paths.clone(),
             db.clone(),
@@ -92,6 +96,7 @@ impl AppState {
             db,
             cache,
             transfers,
+            telegram,
             accounts,
             vfs,
             drives,
@@ -113,10 +118,14 @@ impl AppState {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
                 if let AllmountEvent::AccountUpdated(ref acc) = ev {
-                    if let Err(err) = state_for_events.accounts.sync_account_snapshot(acc).await {
-                        warn!(%err, "failed to persist account snapshot");
-                    }
-                    if matches!(acc.status, AccountStatus::Connected) {
+                    let sync_ok = match state_for_events.accounts.sync_account_snapshot(acc).await {
+                        Ok(()) => true,
+                        Err(err) => {
+                            warn!(%err, "failed to persist account snapshot");
+                            false
+                        }
+                    };
+                    if sync_ok && matches!(acc.status, AccountStatus::Connected) {
                         let drives_mgr = Arc::clone(&state_for_events.drives);
                         let account_id = acc.id;
                         tokio::spawn(async move {

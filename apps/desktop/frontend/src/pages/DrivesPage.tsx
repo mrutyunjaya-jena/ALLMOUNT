@@ -230,7 +230,7 @@ export function DrivesPage({ drives, accounts, onRefresh, onOpenFiles }: DrivesP
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block text-xs font-medium">Telegram Account</label>
+              <label className="mb-1 block text-xs font-medium">Account</label>
               <select
                 value={accountId || connectedAccounts[0]?.id || ""}
                 onChange={(e) => setAccountId(e.target.value)}

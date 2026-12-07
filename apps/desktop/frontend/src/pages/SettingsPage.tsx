@@ -97,6 +97,25 @@ export function SettingsPage({
     }
   };
 
+  const handleToggleAutoDownload = async (enabled: boolean) => {
+    const previous = form;
+    const next = { ...form, auto_download: enabled };
+    setForm(next);
+    setSaveErr(null);
+    try {
+      await onSave(next);
+      setSavedMsg(
+        enabled
+          ? "Auto-download enabled"
+          : "Auto-download disabled (files download on demand only)",
+      );
+      setTimeout(() => setSavedMsg(null), 2500);
+    } catch (err) {
+      setForm(previous);
+      setSaveErr(String(err));
+    }
+  };
+
   const handleSaveTelegramApi = async (e: React.FormEvent) => {
     e.preventDefault();
     setApiErr(null);
@@ -236,6 +255,33 @@ export function SettingsPage({
                 />
                 Enable desktop notifications
               </label>
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-xs font-medium">Auto-Download</span>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Auto-Download"
+                aria-checked={form.auto_download}
+                onClick={() => void handleToggleAutoDownload(!form.auto_download)}
+                className="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus:outline-none"
+                style={{
+                  backgroundColor: form.auto_download ? "var(--btn-primary-bg)" : "var(--bg-muted)",
+                  borderColor: form.auto_download ? "var(--btn-primary-bg)" : "var(--border-subtle)",
+                }}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full transition-transform duration-150 ${
+                    form.auto_download ? "translate-x-4" : "translate-x-0.5"
+                  }`}
+                  style={{
+                    backgroundColor: form.auto_download
+                      ? "var(--btn-primary-fg)"
+                      : "var(--text-primary)",
+                  }}
+                />
+              </button>
             </div>
           </div>
 

@@ -106,6 +106,20 @@ impl Database {
         .map_err(|e| AllmountError::Database(e.to_string()))
     }
 
+    pub fn find_account_by_telegram_user_id(
+        &self,
+        telegram_user_id: i64,
+    ) -> Result<Option<AccountRecord>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, provider, display_name, username, phone_masked, telegram_user_id, session_dir, last_status_json, created_at, last_connected_at FROM accounts WHERE telegram_user_id = ?1 ORDER BY created_at ASC LIMIT 1",
+            [telegram_user_id],
+            row_to_account,
+        )
+        .optional()
+        .map_err(|e| AllmountError::Database(e.to_string()))
+    }
+
     pub fn delete_account(&self, id: AccountId) -> Result<()> {
         let conn = self.lock()?;
         conn.execute("DELETE FROM drives WHERE account_id = ?1", [id.to_string()])
@@ -800,6 +814,13 @@ mod tests {
         };
         db.upsert_account(&acc).unwrap();
         assert_eq!(db.list_accounts().unwrap().len(), 1);
+        assert_eq!(
+            db.find_account_by_telegram_user_id(123456)
+                .unwrap()
+                .map(|a| a.id),
+            Some(acc.id)
+        );
+        assert!(db.find_account_by_telegram_user_id(999999).unwrap().is_none());
 
         let drive = DriveRecord {
             id: DriveId::new(),
@@ -842,5 +863,27 @@ mod tests {
             .unwrap()
             .expect("case-insensitive lookup");
         assert_eq!(found.name, "Projects");
+    }
+
+    #[test]
+    fn settings_roundtrip_and_legacy_auto_download_default() {
+        let db = Database::open_in_memory().expect("open memory db");
+        let legacy_json = r#"{"theme":"dark","launch_on_startup":true,"default_mount_drive_letter":"T","max_cache_size_mb":1024,"cache_ttl_seconds":120,"max_concurrent_transfers":4,"enable_notifications":false,"log_level":"warn"}"#;
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('app_settings', ?1, ?2)",
+                params![legacy_json, Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let loaded = db.load_settings().unwrap();
+        assert!(!loaded.auto_download);
+        assert!(loaded.launch_on_startup);
+
+        let mut updated = loaded;
+        updated.auto_download = true;
+        db.save_settings(&updated).unwrap();
+        assert!(db.load_settings().unwrap().auto_download);
     }
 }

@@ -260,6 +260,8 @@ pub struct AppSettings {
     pub cache_ttl_seconds: u64,
     pub max_concurrent_transfers: usize,
     pub enable_notifications: bool,
+    #[serde(default)]
+    pub auto_download: bool,
     pub log_level: String,
 }
 
@@ -273,6 +275,7 @@ impl Default for AppSettings {
             cache_ttl_seconds: 300,
             max_concurrent_transfers: 8,
             enable_notifications: true,
+            auto_download: false,
             log_level: "info".to_string(),
         }
     }

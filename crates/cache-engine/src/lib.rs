@@ -91,12 +91,25 @@ impl CacheEngine {
             .retain(|(d, _), _| *d != drive_id);
     }
 
+    pub async fn clear_drive(&self, drive_id: DriveId) -> Result<()> {
+        self.invalidate_drive(drive_id).await;
+        let drive_cache_dir = self.cache_dir.join(drive_id.to_string());
+        if drive_cache_dir.exists() {
+            let _ = tokio::fs::remove_dir_all(&drive_cache_dir).await;
+        }
+        Ok(())
+    }
+
     // ---- File Content Cache ----
 
     pub fn cached_file_path(&self, drive_id: DriveId, node_id: NodeId) -> PathBuf {
         self.cache_dir
             .join(drive_id.to_string())
             .join(format!("{node_id}.bin"))
+    }
+
+    pub fn is_file_cached(&self, drive_id: DriveId, node_id: NodeId) -> bool {
+        self.cached_file_path(drive_id, node_id).exists()
     }
 
     pub fn staging_file_path(&self, file_name: &str) -> PathBuf {

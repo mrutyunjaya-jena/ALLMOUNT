@@ -38,6 +38,7 @@ export const api = {
   submitAuthPassword: (accountId: string, password: string) =>
     invoke<void>("submit_auth_password", { accountId, password }),
   disconnectAccount: (accountId: string) => invoke<void>("disconnect_account", { accountId }),
+  logoutAccount: (accountId: string) => invoke<void>("logout_account", { accountId }),
   removeAccount: (accountId: string, deleteLocalSession: boolean) =>
     invoke<void>("remove_account", { accountId, deleteLocalSession }),
 

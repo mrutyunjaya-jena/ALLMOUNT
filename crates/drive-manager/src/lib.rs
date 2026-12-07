@@ -371,11 +371,22 @@ impl DriveManager {
         Ok(())
     }
 
+    /// Unmounts all mounted drives belonging to an account while preserving their configurations.
+    pub async fn unmount_only_account_drives(&self, account_id: AccountId) -> Result<()> {
+        let drives = self.db.list_drives_for_account(account_id)?;
+        for drive in drives {
+            self.vfs.cancel_and_clear_drive(drive.id).await;
+            let _ = self.unmount_drive(drive.id).await;
+        }
+        Ok(())
+    }
+
     /// Unmounts and removes local drive configurations belonging to an account (preserving Telegram channels).
     pub async fn unmount_account_drives(&self, account_id: AccountId) -> Result<()> {
         let drives = self.db.list_drives_for_account(account_id)?;
         for drive in drives {
             let _ = self.unmount_drive(drive.id).await;
+            self.vfs.cancel_and_clear_drive(drive.id).await;
             let _ = self.db.delete_drive(drive.id);
             let _ = self
                 .event_tx
@@ -417,6 +428,11 @@ impl DriveManager {
                 .find(|d| d.remote_container_id == item.container_id)
                 .cloned();
             if existing.is_none() {
+                if self.db.get_account(account_id)?.is_none()
+                    || !provider.is_account_connected(account_id).await
+                {
+                    return Ok(restored_drives);
+                }
                 let letter = pick_next_drive_letter(&used_letters);
                 if let Some(ch) = letter {
                     used_letters.push(ch);

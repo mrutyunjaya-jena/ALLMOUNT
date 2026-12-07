@@ -20,9 +20,9 @@ mod winfsp_fs {
     use windows::core::{w, HSTRING};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL,
-        STATUS_BUFFER_OVERFLOW, STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_IS_A_DIRECTORY,
-        STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
+        STATUS_BUFFER_OVERFLOW, STATUS_CLOUD_FILE_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY,
+        STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNEXPECTED_IO_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -34,11 +34,13 @@ mod winfsp_fs {
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     };
 
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+    const FILE_OPEN_NO_RECALL: u32 = 0x0040_0000;
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::System::Registry::{
         RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
@@ -143,6 +145,7 @@ mod winfsp_fs {
     pub struct AllmountFileContext {
         vfs_path: Mutex<String>,
         is_dir: bool,
+        no_recall: bool,
         dir_buffer: DirBuffer,
         staged_write_path: Option<PathBuf>,
         staged_file: Mutex<Option<std::fs::File>>,
@@ -232,16 +235,25 @@ mod winfsp_fs {
                 .saturating_add(nanos / 100)
         }
 
-        fn fill_file_info_from_node(node: &VfsNode, out: &mut FileInfo) {
+        fn file_attributes_for_node(&self, node: &VfsNode) -> u32 {
             let mut attrs = if node.kind == NodeKind::Folder {
                 FILE_ATTRIBUTE_DIRECTORY.0
-            } else {
+            } else if self.vfs.is_file_cached(self.drive_id, node.id) {
                 FILE_ATTRIBUTE_ARCHIVE.0
+            } else {
+                // Mark uncached remote files offline so Explorer/thumbnails/indexers do not auto-download folders.
+                FILE_ATTRIBUTE_ARCHIVE.0
+                    | FILE_ATTRIBUTE_OFFLINE.0
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
             };
             if node.name.starts_with('.') || is_transient_temp_name(&node.name) {
                 attrs |= FILE_ATTRIBUTE_HIDDEN.0;
             }
-            out.file_attributes = attrs;
+            attrs
+        }
+
+        fn fill_file_info_from_node(&self, node: &VfsNode, out: &mut FileInfo) {
+            out.file_attributes = self.file_attributes_for_node(node);
             out.file_size = node.size_bytes;
             out.allocation_size = node.size_bytes.div_ceil(4096).saturating_mul(4096);
             out.creation_time = Self::to_filetime(node.created_at);
@@ -331,17 +343,7 @@ mod winfsp_fs {
             }
             let attributes = match self.vfs.resolve_path(self.drive_id, &vfs_path) {
                 Ok(None) => FILE_ATTRIBUTE_DIRECTORY.0,
-                Ok(Some(n)) => {
-                    let mut attrs = if n.kind == NodeKind::Folder {
-                        FILE_ATTRIBUTE_DIRECTORY.0
-                    } else {
-                        FILE_ATTRIBUTE_ARCHIVE.0
-                    };
-                    if n.name.starts_with('.') || is_transient_temp_name(&n.name) {
-                        attrs |= FILE_ATTRIBUTE_HIDDEN.0;
-                    }
-                    attrs
-                }
+                Ok(Some(n)) => self.file_attributes_for_node(&n),
                 Err(AllmountError::NotFound(_)) => {
                     if self.get_pending_path(&vfs_path).is_some() {
                         FILE_ATTRIBUTE_ARCHIVE.0
@@ -414,6 +416,7 @@ mod winfsp_fs {
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
             }
             let delete_on_close = (create_options & FILE_DELETE_ON_CLOSE) != 0;
+            let no_recall = (create_options & FILE_OPEN_NO_RECALL) != 0;
             let node_opt = match self.vfs.resolve_path(self.drive_id, &vfs_path) {
                 Ok(opt) => opt,
                 Err(AllmountError::NotFound(_)) => {
@@ -435,6 +438,7 @@ mod winfsp_fs {
                         return Ok(AllmountFileContext {
                             vfs_path: Mutex::new(vfs_path),
                             is_dir: false,
+                            no_recall,
                             dir_buffer: DirBuffer::new(),
                             staged_write_path: None,
                             staged_file: Mutex::new(None),
@@ -458,6 +462,7 @@ mod winfsp_fs {
                     Ok(AllmountFileContext {
                         vfs_path: Mutex::new(vfs_path),
                         is_dir: true,
+                        no_recall: false,
                         dir_buffer: DirBuffer::new(),
                         staged_write_path: None,
                         staged_file: Mutex::new(None),
@@ -475,7 +480,7 @@ mod winfsp_fs {
                     if !is_dir && (create_options & FILE_DIRECTORY_FILE) != 0 {
                         return Err(STATUS_NOT_A_DIRECTORY.into());
                     }
-                    Self::fill_file_info_from_node(&node, file_info.as_mut());
+                    self.fill_file_info_from_node(&node, file_info.as_mut());
                     let staged_write_path = if is_dir {
                         None
                     } else {
@@ -488,6 +493,7 @@ mod winfsp_fs {
                     Ok(AllmountFileContext {
                         vfs_path: Mutex::new(vfs_path),
                         is_dir,
+                        no_recall,
                         dir_buffer: DirBuffer::new(),
                         staged_write_path,
                         staged_file: Mutex::new(None),
@@ -534,10 +540,11 @@ mod winfsp_fs {
                     .rt
                     .block_on(self.vfs.create_folder_fast(self.drive_id, &vfs_path))
                     .map_err(Self::map_err)?;
-                Self::fill_file_info_from_node(&node, file_info.as_mut());
+                self.fill_file_info_from_node(&node, file_info.as_mut());
                 return Ok(AllmountFileContext {
                     vfs_path: Mutex::new(vfs_path),
                     is_dir: true,
+                    no_recall: false,
                     dir_buffer: DirBuffer::new(),
                     staged_write_path: None,
                     staged_file: Mutex::new(None),
@@ -595,6 +602,7 @@ mod winfsp_fs {
             Ok(AllmountFileContext {
                 vfs_path: Mutex::new(vfs_path),
                 is_dir: false,
+                no_recall: false,
                 dir_buffer: DirBuffer::new(),
                 staged_write_path: Some(staged_path),
                 staged_file: Mutex::new(Some(file)),
@@ -730,7 +738,7 @@ mod winfsp_fs {
             };
             match node_opt {
                 None => self.fill_root_info(file_info),
-                Some(node) => Self::fill_file_info_from_node(&node, file_info),
+                Some(node) => self.fill_file_info_from_node(&node, file_info),
             }
             Ok(())
         }
@@ -781,7 +789,7 @@ mod winfsp_fs {
                 let mut dot = DirInfo::<255>::new();
                 dot.set_name(".")?;
                 match folder_node {
-                    Some(ref n) => Self::fill_file_info_from_node(n, dot.file_info_mut()),
+                    Some(ref n) => self.fill_file_info_from_node(n, dot.file_info_mut()),
                     None => self.fill_root_info(dot.file_info_mut()),
                 }
                 lock.write(&mut dot)?;
@@ -797,7 +805,7 @@ mod winfsp_fs {
                     }
                     let mut entry = DirInfo::<255>::new();
                     if entry.set_name(&child.name).is_ok() {
-                        Self::fill_file_info_from_node(child, entry.file_info_mut());
+                        self.fill_file_info_from_node(child, entry.file_info_mut());
                         if lock.write(&mut entry).is_err() {
                             break;
                         }
@@ -966,6 +974,9 @@ mod winfsp_fs {
                     let vfs_path = context.vfs_path();
                     match self.vfs.resolve_path(self.drive_id, &vfs_path) {
                         Ok(Some(node)) => {
+                            if context.no_recall && !self.vfs.is_file_cached(self.drive_id, node.id) {
+                                return Err(STATUS_CLOUD_FILE_ACCESS_DENIED.into());
+                            }
                             let cached_path = self
                                 .rt
                                 .block_on(self.vfs.open_file_cached(self.drive_id, node.id))

@@ -466,6 +466,25 @@ impl TransferEngine {
         }
     }
 
+    pub async fn cancel_transfers_for_drive(&self, drive_id: DriveId) {
+        let Ok(records) = self.db.list_transfers(1000) else {
+            return;
+        };
+        for rec in records {
+            if rec.drive_id == drive_id
+                && matches!(
+                    rec.status,
+                    TransferStatus::Queued
+                        | TransferStatus::InProgress
+                        | TransferStatus::Paused
+                        | TransferStatus::Verifying
+                )
+            {
+                let _ = self.cancel_transfer(rec.id).await;
+            }
+        }
+    }
+
     async fn unregister_transfer_handle(&self, transfer_id: TransferId, node_id: Option<NodeId>) {
         self.active_cancels.write().await.remove(&transfer_id);
         self.active_pauses.write().await.remove(&transfer_id);

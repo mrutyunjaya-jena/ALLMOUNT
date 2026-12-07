@@ -12,21 +12,25 @@ use qrcode::render::svg;
 use qrcode::QrCode;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tdlib_rs::enums::{
-    AuthenticationCodeType, AuthorizationState, Chat, ChatList, ChatType, Chats,
-    File as TdFileEnum, FileType, InputFile, InputMessageContent, Message as TdMessageEnum,
-    MessageContent, Messages, SupergroupFullInfo, Update, User as TdUserEnum,
+    AuthenticationCodeType, AuthorizationState, AutoDownloadSettingsPresets, Chat, ChatList,
+    ChatType, Chats, File as TdFileEnum, FileType, InputFile, InputMessageContent,
+    Message as TdMessageEnum, MessageContent, Messages, NetworkType, SupergroupFullInfo, Update,
+    User as TdUserEnum,
 };
 use tdlib_rs::functions;
 use tdlib_rs::types::{
-    File as TdFile, FormattedText, InputFileId, InputFileLocal, InputMessageDocument,
-    InputMessageText, Message as TdMessage,
+    AutoDownloadSettings, File as TdFile, FormattedText, InputFileId, InputFileLocal,
+    InputMessageDocument, InputMessageText, Message as TdMessage,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, RwLock};
 use tracing::{debug, info, warn};
 
 const TELEGRAM_MAX_DOCUMENT_BYTES: u64 = 2_000_000_000;
+
+pub type DuplicateAccountLookup = Arc<dyn Fn(i64, AccountId) -> Option<String> + Send + Sync>;
 
 #[derive(Debug, Clone)]
 enum PendingAuthIntent {
@@ -39,6 +43,7 @@ struct ClientRuntime {
     client_id: i32,
     status: Arc<RwLock<AccountStatus>>,
     intent: Arc<RwLock<PendingAuthIntent>>,
+    closed_notify: Arc<Notify>,
     file_waiters: Arc<RwLock<HashMap<i32, mpsc::UnboundedSender<TdFile>>>>,
     file_path_waiters: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<TdFile>>>>,
     send_waiters: Arc<RwLock<HashMap<i64, oneshot::Sender<std::result::Result<TdMessage, String>>>>>,
@@ -135,6 +140,8 @@ pub struct TelegramProvider {
     event_tx: broadcast::Sender<AllmountEvent>,
     clients: Arc<RwLock<HashMap<AccountId, Arc<ClientRuntime>>>>,
     account_snapshots: Arc<RwLock<HashMap<AccountId, AccountRecord>>>,
+    duplicate_lookup: Arc<std::sync::RwLock<Option<DuplicateAccountLookup>>>,
+    auto_download_enabled: Arc<AtomicBool>,
 }
 
 impl TelegramProvider {
@@ -144,6 +151,87 @@ impl TelegramProvider {
             event_tx,
             clients: Arc::new(RwLock::new(HashMap::new())),
             account_snapshots: Arc::new(RwLock::new(HashMap::new())),
+            duplicate_lookup: Arc::new(std::sync::RwLock::new(None)),
+            auto_download_enabled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_duplicate_account_lookup(&self, lookup: DuplicateAccountLookup) {
+        if let Ok(mut guard) = self.duplicate_lookup.write() {
+            *guard = Some(lookup);
+        }
+    }
+
+    pub fn is_auto_download_enabled(&self) -> bool {
+        self.auto_download_enabled.load(Ordering::Relaxed)
+    }
+
+    pub async fn set_auto_download_enabled(&self, enabled: bool) {
+        self.auto_download_enabled.store(enabled, Ordering::Relaxed);
+        let active_clients: Vec<i32> = self
+            .clients
+            .read()
+            .await
+            .values()
+            .map(|rt| rt.client_id)
+            .collect();
+        for client_id in active_clients {
+            Self::apply_auto_download_settings_for_client(client_id, enabled).await;
+        }
+    }
+
+    async fn apply_auto_download_settings_for_client(client_id: i32, enabled: bool) {
+        if !enabled {
+            let disabled = AutoDownloadSettings {
+                is_auto_download_enabled: false,
+                max_photo_file_size: 0,
+                max_video_file_size: 0,
+                max_other_file_size: 0,
+                video_upload_bitrate: 0,
+                preload_large_videos: false,
+                preload_next_audio: false,
+                preload_stories: false,
+                use_less_data_for_calls: false,
+            };
+            for net in [
+                NetworkType::WiFi,
+                NetworkType::Other,
+                NetworkType::Mobile,
+                NetworkType::MobileRoaming,
+            ] {
+                let _ =
+                    functions::set_auto_download_settings(disabled.clone(), net, client_id).await;
+            }
+            return;
+        }
+
+        let (wifi, other, mobile, roaming) =
+            match functions::get_auto_download_settings_presets(client_id).await {
+                Ok(AutoDownloadSettingsPresets::AutoDownloadSettingsPresets(p)) => {
+                    (p.high.clone(), p.high, p.medium, p.low)
+                }
+                Err(_) => {
+                    let std_cfg = AutoDownloadSettings {
+                        is_auto_download_enabled: true,
+                        max_photo_file_size: 10 * 1024 * 1024,
+                        max_video_file_size: 25 * 1024 * 1024,
+                        max_other_file_size: 10 * 1024 * 1024,
+                        video_upload_bitrate: 0,
+                        preload_large_videos: false,
+                        preload_next_audio: false,
+                        preload_stories: false,
+                        use_less_data_for_calls: false,
+                    };
+                    (std_cfg.clone(), std_cfg.clone(), std_cfg.clone(), std_cfg)
+                }
+            };
+        for (cfg, net) in [
+            (wifi, NetworkType::WiFi),
+            (other, NetworkType::Other),
+            (mobile, NetworkType::Mobile),
+            (roaming, NetworkType::MobileRoaming),
+        ] {
+            let _ = functions::set_auto_download_settings(cfg, net, client_id).await;
         }
     }
 
@@ -195,6 +283,7 @@ impl TelegramProvider {
             client_id,
             status: Arc::new(RwLock::new(AccountStatus::Connecting)),
             intent: Arc::new(RwLock::new(intent)),
+            closed_notify: Arc::new(Notify::new()),
             file_waiters: Arc::new(RwLock::new(HashMap::new())),
             file_path_waiters: Arc::new(RwLock::new(HashMap::new())),
             send_waiters: Arc::new(RwLock::new(HashMap::new())),
@@ -216,6 +305,8 @@ impl TelegramProvider {
         let account_id = account.id;
         let snapshots = Arc::clone(&self.account_snapshots);
         let clients = Arc::clone(&self.clients);
+        let duplicate_lookup = Arc::clone(&self.duplicate_lookup);
+        let auto_download_enabled = Arc::clone(&self.auto_download_enabled);
         let event_tx = self.event_tx.clone();
         let rt_clone = Arc::clone(&runtime);
         let db_dir_str = db_dir.to_string_lossy().to_string();
@@ -239,6 +330,8 @@ impl TelegramProvider {
                             &rt_clone,
                             &snapshots,
                             &clients,
+                            &duplicate_lookup,
+                            &auto_download_enabled,
                             &event_tx,
                         )
                         .await;
@@ -308,6 +401,28 @@ impl TelegramProvider {
         Ok(account)
     }
 
+    async fn find_duplicate_owner(
+        telegram_user_id: i64,
+        current_account_id: AccountId,
+        snapshots: &Arc<RwLock<HashMap<AccountId, AccountRecord>>>,
+        duplicate_lookup: &Arc<std::sync::RwLock<Option<DuplicateAccountLookup>>>,
+    ) -> Option<String> {
+        {
+            let map = snapshots.read().await;
+            if let Some(existing) = map
+                .values()
+                .find(|a| a.id != current_account_id && a.telegram_user_id == Some(telegram_user_id))
+            {
+                return Some(existing.display_name.clone());
+            }
+        }
+        let lookup = duplicate_lookup
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        lookup.and_then(|f| f(telegram_user_id, current_account_id))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_auth_state(
         account_id: AccountId,
@@ -320,6 +435,8 @@ impl TelegramProvider {
         runtime: &Arc<ClientRuntime>,
         snapshots: &Arc<RwLock<HashMap<AccountId, AccountRecord>>>,
         clients: &Arc<RwLock<HashMap<AccountId, Arc<ClientRuntime>>>>,
+        duplicate_lookup: &Arc<std::sync::RwLock<Option<DuplicateAccountLookup>>>,
+        auto_download_enabled: &Arc<AtomicBool>,
         event_tx: &broadcast::Sender<AllmountEvent>,
     ) {
         match state {
@@ -459,6 +576,44 @@ impl TelegramProvider {
             AuthorizationState::Ready => {
                 let mut updated = snapshots.read().await.get(&account_id).cloned();
                 if let Ok(TdUserEnum::User(me)) = functions::get_me(client_id).await {
+                    if let Some(existing_name) =
+                        Self::find_duplicate_owner(me.id, account_id, snapshots, duplicate_lookup)
+                            .await
+                    {
+                        warn!(
+                            %account_id,
+                            telegram_user_id = me.id,
+                            %existing_name,
+                            "Rejecting duplicate login for already-connected Telegram account"
+                        );
+                        clients.write().await.remove(&account_id);
+                        Self::set_failed(
+                            account_id,
+                            format!(
+                                "This Telegram account is already logged in as '{existing_name}'. Each Telegram account can only be connected once."
+                            ),
+                            runtime,
+                            snapshots,
+                            event_tx,
+                        )
+                        .await;
+                        // Terminate only the temporary duplicate login session without touching the existing account.
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(4),
+                                functions::log_out(client_id),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                functions::close(client_id),
+                            )
+                            .await;
+                            TdlibDispatcher::global().unregister_client(client_id);
+                        });
+                        return;
+                    }
+
                     if let Some(ref mut acc) = updated {
                         let full_name = format!("{} {}", me.first_name, me.last_name)
                             .trim()
@@ -478,6 +633,11 @@ impl TelegramProvider {
                         acc.last_connected_at = Some(Utc::now());
                     }
                 }
+                Self::apply_auto_download_settings_for_client(
+                    client_id,
+                    auto_download_enabled.load(Ordering::Relaxed),
+                )
+                .await;
                 if let Some(mut acc) = updated {
                     acc.status = AccountStatus::Connected;
                     *runtime.status.write().await = AccountStatus::Connected;
@@ -486,7 +646,19 @@ impl TelegramProvider {
                 }
                 info!(%account_id, "Telegram account authenticated and ready");
             }
-            AuthorizationState::Closed | AuthorizationState::LoggingOut => {
+            AuthorizationState::Closed => {
+                clients.write().await.remove(&account_id);
+                runtime.closed_notify.notify_waiters();
+                Self::update_status(
+                    account_id,
+                    AccountStatus::Disconnected,
+                    runtime,
+                    snapshots,
+                    event_tx,
+                )
+                .await;
+            }
+            AuthorizationState::LoggingOut => {
                 clients.write().await.remove(&account_id);
                 Self::update_status(
                     account_id,
@@ -621,8 +793,20 @@ impl TelegramProvider {
     }
 
     pub async fn logout_account(&self, account_id: AccountId) -> Result<()> {
+        self.account_snapshots.write().await.remove(&account_id);
         if let Some(rt) = self.clients.write().await.remove(&account_id) {
-            let _ = functions::log_out(rt.client_id).await;
+            let closed_waiter = rt.closed_notify.notified();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                functions::log_out(rt.client_id),
+            )
+            .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), closed_waiter).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                functions::close(rt.client_id),
+            )
+            .await;
             TdlibDispatcher::global().unregister_client(rt.client_id);
         }
         Ok(())
@@ -1161,6 +1345,9 @@ impl TelegramProvider {
                 tokio::fs::create_dir_all(parent).await?;
             }
             tokio::fs::copy(&doc.document.local.path, destination_path).await?;
+            if !self.auto_download_enabled.load(Ordering::Relaxed) {
+                let _ = functions::delete_file(td_file_id, rt.client_id).await;
+            }
             let _ = progress_tx.send(TransferProgress {
                 transferred_bytes: expected_total,
                 total_bytes: expected_total,
@@ -1262,6 +1449,10 @@ impl TelegramProvider {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::copy(&local_src, destination_path).await?;
+        if !self.auto_download_enabled.load(Ordering::Relaxed) {
+            // Avoid keeping duplicate copies in TDLib's internal tdlib-files directory once copied.
+            let _ = functions::delete_file(td_file_id, rt.client_id).await;
+        }
         let _ = progress_tx.send(TransferProgress {
             transferred_bytes: expected_total,
             total_bytes: expected_total,
@@ -2197,5 +2388,55 @@ mod tests {
         let _ = provider.disconnect_account(acc_id).await;
         let _ = std::fs::remove_dir_all(&base);
         assert!(saw_transition, "TDLib stayed stuck in Connecting!");
+    }
+
+    #[tokio::test]
+    async fn detects_duplicate_telegram_user_across_accounts() {
+        let base = std::env::temp_dir().join(format!("allmount-dup-test-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::new(base.clone());
+        let (tx, _rx) = broadcast::channel(8);
+        let provider = TelegramProvider::new(paths.clone(), tx);
+
+        let existing_id = AccountId::new();
+        let candidate_id = AccountId::new();
+        provider.account_snapshots.write().await.insert(
+            existing_id,
+            AccountRecord {
+                id: existing_id,
+                provider: ProviderKind::Telegram,
+                display_name: "Primary Account".into(),
+                username: None,
+                phone_masked: None,
+                telegram_user_id: Some(777_888),
+                session_dir: paths.account_session_dir(existing_id),
+                status: AccountStatus::Connected,
+                created_at: Utc::now(),
+                last_connected_at: None,
+            },
+        );
+
+        let dup = TelegramProvider::find_duplicate_owner(
+            777_888,
+            candidate_id,
+            &provider.account_snapshots,
+            &provider.duplicate_lookup,
+        )
+        .await;
+        assert_eq!(dup.as_deref(), Some("Primary Account"));
+
+        // Reconnecting the same AccountId must not trigger a duplicate error.
+        let self_check = TelegramProvider::find_duplicate_owner(
+            777_888,
+            existing_id,
+            &provider.account_snapshots,
+            &provider.duplicate_lookup,
+        )
+        .await;
+        assert!(self_check.is_none());
+
+        provider.set_auto_download_enabled(true).await;
+        assert!(provider.is_auto_download_enabled());
+        provider.set_auto_download_enabled(false).await;
+        assert!(!provider.is_auto_download_enabled());
     }
 }

@@ -93,6 +93,15 @@ impl VirtualFileSystem {
             .insert(provider.kind(), provider);
     }
 
+    pub async fn cancel_and_clear_drive(&self, drive_id: DriveId) {
+        self.transfers.cancel_transfers_for_drive(drive_id).await;
+        let _ = self.cache.clear_drive(drive_id).await;
+    }
+
+    pub fn is_file_cached(&self, drive_id: DriveId, node_id: NodeId) -> bool {
+        self.cache.is_file_cached(drive_id, node_id)
+    }
+
     async fn get_provider(&self, drive: &DriveRecord) -> Result<Arc<dyn StorageProvider>> {
         self.providers
             .read()

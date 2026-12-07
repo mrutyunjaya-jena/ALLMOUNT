@@ -35,6 +35,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   cache_ttl_seconds: 300,
   max_concurrent_transfers: 3,
   enable_notifications: true,
+  auto_download: false,
   log_level: "info",
 };
 
@@ -177,6 +178,7 @@ export function App() {
           maybeRefreshStats(true);
         } else if (ev.type === "drive_removed") {
           setDrives((prev) => prev.filter((d) => d.id !== ev.payload.drive_id));
+          setSelectedDriveId((prev) => (prev === ev.payload.drive_id ? null : prev));
           maybeRefreshStats(true);
         } else if (ev.type === "drive_tree_changed") {
           setTreeVersion((v) => v + 1);

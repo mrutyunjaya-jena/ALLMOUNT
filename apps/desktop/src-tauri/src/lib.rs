@@ -128,6 +128,7 @@ pub fn run() {
             commands::submit_auth_code,
             commands::submit_auth_password,
             commands::disconnect_account,
+            commands::logout_account,
             commands::remove_account,
             commands::list_drives,
             commands::create_drive,

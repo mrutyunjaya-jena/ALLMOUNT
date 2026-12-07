@@ -5,6 +5,7 @@ import {
   Globe,
   HardDrive,
   Lock,
+  LogOut,
   Plus,
   QrCode,
   RefreshCw,
@@ -94,6 +95,7 @@ export function AccountsPage({ accounts, onRefresh, onOpenSettings }: AccountsPa
   const [passwordInput, setPasswordInput] = useState("");
 
   const [removeTarget, setRemoveTarget] = useState<AccountRecord | null>(null);
+  const [logoutTarget, setLogoutTarget] = useState<AccountRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -400,7 +402,19 @@ export function AccountsPage({ accounts, onRefresh, onOpenSettings }: AccountsPa
                       </button>
                     )}
 
+                    {(acc.telegram_user_id !== null || acc.status.state === "connected") && (
+                      <button
+                        disabled={busy}
+                        onClick={() => setLogoutTarget(acc)}
+                        className="mono-btn-secondary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        Logout
+                      </button>
+                    )}
+
                     <button
+                      disabled={busy}
                       onClick={() => setRemoveTarget(acc)}
                       title="Remove account"
                       className="mono-btn-secondary rounded-md p-1.5"
@@ -707,6 +721,12 @@ export function AccountsPage({ accounts, onRefresh, onOpenSettings }: AccountsPa
                 <div className="text-xs">{activeAuthAccount.status.reason}</div>
                 <button
                   onClick={() => {
+                    if (!activeAuthAccount.telegram_user_id) {
+                      void api
+                        .removeAccount(activeAuthAccount.id, true)
+                        .then(onRefresh)
+                        .catch(() => {});
+                    }
                     setError(null);
                     setActiveAuthAccountId(null);
                   }}
@@ -724,6 +744,55 @@ export function AccountsPage({ accounts, onRefresh, onOpenSettings }: AccountsPa
             )}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={logoutTarget !== null}
+        title="Logout Account"
+        onClose={() => setLogoutTarget(null)}
+      >
+        <div className="space-y-4">
+          <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
+            Log out of{" "}
+            <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+              {logoutTarget?.display_name}
+            </span>
+            ?
+          </p>
+          <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+            Logging out unmounts all active drives for this account, ends this Telegram login session, and clears its local session data. Your remote Telegram channels and files remain untouched.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              onClick={() => setLogoutTarget(null)}
+              className="mono-btn-secondary rounded-md px-3 py-1.5 text-xs font-medium"
+            >
+              Cancel
+            </button>
+            <button
+              disabled={busy}
+              onClick={async () => {
+                if (!logoutTarget) return;
+                setError(null);
+                try {
+                  setBusy(true);
+                  await api.logoutAccount(logoutTarget.id);
+                  setLogoutTarget(null);
+                  await onRefresh();
+                } catch (err) {
+                  setError(String(err));
+                  setLogoutTarget(null);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="mono-btn-primary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              {busy ? "Logging out..." : "Logout"}
+            </button>
+          </div>
+        </div>
       </Modal>
 
       <Modal

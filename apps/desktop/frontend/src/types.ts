@@ -121,6 +121,7 @@ export interface AppSettings {
   cache_ttl_seconds: number;
   max_concurrent_transfers: number;
   enable_notifications: boolean;
+  auto_download: boolean;
   log_level: string;
 }
 
